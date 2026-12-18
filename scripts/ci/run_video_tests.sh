@@ -28,6 +28,11 @@ for spec in $SPECS; do
   M=$(python -c "import json;print(max(json.load(open('$dir/verify.json'))['mean_abs_diff_vs_first']))")
   L=$(python -c "import json;print(json.load(open('$dir/verify.json')).get('last_frame_psnr_vs_input'))")
   echo "| $name | $frames | ${W}x${H} | $T | $V | $P | $L | $M | $ok |" >> "$summary"
+  # small preview in the log (artifact downloads are not always possible)
+  python -c "
+from PIL import Image; import base64, io
+im = Image.open('$dir/contact_sheet.jpg'); im.thumbnail((1400, 400))
+b = io.BytesIO(); im.save(b, 'JPEG', quality=80); print('CONTACT_SHEET_B64 $name ' + base64.b64encode(b.getvalue()).decode())"
   echo "::endgroup::"
 done
 cat "$summary"

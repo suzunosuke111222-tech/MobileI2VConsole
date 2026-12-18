@@ -179,7 +179,7 @@ jobs:
         run: dotnet test tests/MobileI2V.Core.Tests -c Release
       - name: C# pipeline vs Python reference (same models, same input, same seed)
         run: |
-          set -e
+          set -eo pipefail
           for run in 256p_landscape_17f_fp32_flow_euler30 256p_landscape_17f_int8_flow_euler30 256p_landscape_17f_int8_distilled22; do
             meta=ref/out/videos/$run/meta.json
             [ -f "$meta" ] || { echo "missing $meta"; exit 1; }

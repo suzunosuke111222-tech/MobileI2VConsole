@@ -21,8 +21,8 @@ def main():
         sys.exit(1)
     mse = float(np.mean((a - b) ** 2))
     p = 99.0 if mse == 0 else 10 * np.log10(255 ** 2 / mse)
-    res = {"psnr_db": round(p, 2), "max_abs_diff": float(np.max(np.abs(a - b))),
-           "pct_pixels_differ": round(float(np.mean(a != b)) * 100, 4), "ok": p >= args.min_psnr}
+    res = {"psnr_db": round(float(p), 2), "max_abs_diff": float(np.max(np.abs(a - b))),
+           "pct_pixels_differ": round(float(np.mean(a != b)) * 100, 4), "ok": bool(p >= args.min_psnr)}
     print(json.dumps(res))
     sys.exit(0 if res["ok"] else 1)
 
