@@ -9,6 +9,8 @@ on:
 env:
   OFFICIAL_REPO: https://github.com/hustvl/MobileI2V.git
   OFFICIAL_COMMIT: 0063740743d06a60796242e650d7df8ba0a1b920
+  TURBO_REPO: https://github.com/hustvl/Turbo-VAED.git
+  TURBO_COMMIT: 6bd3adf679f140abb7d87fe183ae69e54bf64a7f
 
 jobs:
   vae:
@@ -25,6 +27,8 @@ jobs:
       - run: |
           git init official && cd official && git remote add origin "$OFFICIAL_REPO"
           git fetch --depth 1 origin "$OFFICIAL_COMMIT" && git checkout FETCH_HEAD
+          cd .. && git init turbo && cd turbo && git remote add origin "$TURBO_REPO"
+          git fetch --depth 1 origin "$TURBO_COMMIT" && git checkout FETCH_HEAD
       - uses: actions/cache@v4
         with:
           path: weights
@@ -40,5 +44,5 @@ jobs:
       - run: |
           for p in 360p 720p; do
             python scripts/convert/diagnose_vae.py --official-repo official --ltx-vae weights/ltx/vae \
-              --turbo-vaed weights/Turbo-VAED-LTX.pth --image test_input.png --preset $p
+              --turbo-vaed weights/Turbo-VAED-LTX.pth --turbo-repo turbo --image test_input.png --preset $p
           done

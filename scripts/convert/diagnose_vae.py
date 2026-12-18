@@ -39,6 +39,7 @@ def main():
     ap.add_argument("--official-repo", required=True)
     ap.add_argument("--ltx-vae", required=True)
     ap.add_argument("--turbo-vaed", required=True)
+    ap.add_argument("--turbo-repo", required=True)
     ap.add_argument("--image", required=True)
     ap.add_argument("--preset", default="360p")
     args = ap.parse_args()
@@ -50,6 +51,7 @@ def main():
     img = torch.from_numpy(spec.image_to_tensor(rgb))
     ltx = vae_mod.load_ltx_vae(args.ltx_vae)
     turbo = vae_mod.load_turbo_decoder(args.official_repo, args.turbo_vaed).eval()
+    turbo_ref = vae_mod.load_turbo_reference(args.turbo_repo, args.turbo_vaed)
     print("ltx config:", json.dumps({k: (v if not hasattr(v, "tolist") else None) for k, v in dict(ltx.config).items()}, default=str))
 
     dist = ltx.encode(img).latent_dist
@@ -67,10 +69,8 @@ def main():
     for zname, z in (("mean", mean), ("sample", sample)):
         zs = z.repeat(1, 1, T, 1, 1)
         variants = {"ltx_decoder": lambda q: ltx.decode(q).sample,
-                    "turbo_raw": lambda q: turbo(q)}
-        if lm is not None:
-            variants["turbo_normalised"] = lambda q: turbo((q - lm.view(1, -1, 1, 1, 1)) / ls.view(1, -1, 1, 1, 1))
-            variants["ltx_decoder_normalised_in"] = lambda q: ltx.decode((q - lm.view(1, -1, 1, 1, 1)) / ls.view(1, -1, 1, 1, 1)).sample
+                    "turbo_reference": lambda q: turbo_ref(q),
+                    "turbo_coreml_reimpl": lambda q: turbo(q)}
         for vname, fn in variants.items():
             try:
                 out = to_u8(fn(zs))[: p.out_h, : p.out_w]
