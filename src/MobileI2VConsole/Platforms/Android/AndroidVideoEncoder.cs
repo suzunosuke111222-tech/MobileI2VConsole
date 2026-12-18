@@ -1,6 +1,7 @@
 using Android.Media;
 using Java.Nio;
 using MobileI2VConsole.Services;
+using AImage = Android.Media.Image;
 
 namespace MobileI2VConsole.Platforms.Android;
 
@@ -115,7 +116,7 @@ public class AndroidVideoEncoder : IVideoEncoder
         return outputPath;
     }
 
-    private static void WriteYuv(Image image, byte[] rgba, int w, int h)
+    private static void WriteYuv(AImage image, byte[] rgba, int w, int h)
     {
         var planes = image.GetPlanes()!;
         int cw = w / 2, ch = h / 2;

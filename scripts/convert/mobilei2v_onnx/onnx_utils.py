@@ -13,17 +13,38 @@ from onnx import numpy_helper
 PAGE = 4096  # page-aligned offsets so ONNX Runtime can memory-map the weights
 
 
+def _movedim_as_permute(self, source, destination):
+    """Tensor.movedim via permute with non-negative indices.  The TorchScript
+    ONNX exporter (torch 2.4) emits Transpose perms containing -1 for
+    movedim(1, -1) (used throughout diffusers' LTX VAE), which ONNX rejects."""
+    nd = self.dim()
+    src = [s % nd for s in (source if isinstance(source, (list, tuple)) else [source])]
+    dst = [d % nd for d in (destination if isinstance(destination, (list, tuple)) else [destination])]
+    perm = [None] * nd
+    for s, d in zip(src, dst):
+        perm[d] = s
+    rest = iter(i for i in range(nd) if i not in src)
+    perm = [p if p is not None else next(rest) for p in perm]
+    return self.permute(*perm)
+
+
 def export(module, args, path, input_names, output_names, opset=17):
     import torch
 
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with torch.no_grad():
+    orig_method, orig_fn = torch.Tensor.movedim, torch.movedim
+    torch.Tensor.movedim = _movedim_as_permute
+    torch.movedim = _movedim_as_permute
+    try:
+      with torch.no_grad():
         torch.onnx.export(
             module, args, str(path),
             input_names=input_names, output_names=output_names,
             opset_version=opset, do_constant_folding=True,
         )
+    finally:
+        torch.Tensor.movedim, torch.movedim = orig_method, orig_fn
     return path
 
 
