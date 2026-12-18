@@ -51,6 +51,8 @@ def main(argv=None):
     ap.add_argument("--vae-ceiling", type=float,
                     help="PSNR of a static VAE round trip (run_pipeline meta). frame 0 must be within --max-gap dB of it")
     ap.add_argument("--max-gap", type=float, default=3.0)
+    ap.add_argument("--min-vae-psnr", type=float, default=28.0,
+                    help="LTX encoder + Turbo-VAED round trip must reach this (reference decoder: ~36 dB)")
     ap.add_argument("--min-first-psnr", type=float, default=12.0,
                     help="absolute floor: catches a first frame unrelated to the input")
     ap.add_argument("--min-motion", type=float, default=0.5)
@@ -88,6 +90,8 @@ def main(argv=None):
             fails.append(f"first frame does not match input (PSNR {res['first_frame_psnr_vs_input']})")
         if args.vae_ceiling is not None:
             res["vae_roundtrip_psnr_vs_input"] = args.vae_ceiling
+            if args.vae_ceiling < args.min_vae_psnr:
+                fails.append(f"VAE round trip only {args.vae_ceiling} dB (< {args.min_vae_psnr}): decoder/encoder mismatch")
             if res["first_frame_psnr_vs_input"] < args.vae_ceiling - args.max_gap:
                 fails.append(f"first frame {res['first_frame_psnr_vs_input']} dB is > {args.max_gap} dB below the VAE round trip ({args.vae_ceiling} dB)")
     res["ok"] = not fails

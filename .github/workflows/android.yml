@@ -44,6 +44,8 @@ on:
 env:
   OFFICIAL_REPO: https://github.com/hustvl/MobileI2V.git
   OFFICIAL_COMMIT: 0063740743d06a60796242e650d7df8ba0a1b920
+  TURBO_REPO: https://github.com/hustvl/Turbo-VAED.git
+  TURBO_COMMIT: 6bd3adf679f140abb7d87fe183ae69e54bf64a7f
   PRESETS: ${{ github.event.inputs.presets || '256p,360p,480p,720p' }}
   FRAMES: ${{ github.event.inputs.frames || '9,17' }}
   DOTNET_VERSION: "10.0.x"
@@ -71,12 +73,14 @@ jobs:
           sudo apt-get update && sudo apt-get install -y ffmpeg
           pip install -r scripts/convert/requirements.txt
 
-      - name: Checkout official MobileI2V (pinned)
+      - name: Checkout official MobileI2V + Turbo-VAED (pinned)
         run: |
           git init official && cd official
           git remote add origin "$OFFICIAL_REPO"
           git fetch --depth 1 origin "$OFFICIAL_COMMIT"
           git checkout FETCH_HEAD
+          cd .. && git init turbo && cd turbo && git remote add origin "$TURBO_REPO"
+          git fetch --depth 1 origin "$TURBO_COMMIT" && git checkout FETCH_HEAD
 
       - name: Cache weights
         uses: actions/cache@v4
@@ -98,7 +102,7 @@ jobs:
         run: |
           python scripts/convert/export_all.py \
             --official-repo official --transformer weights/hybrid_371.pth \
-            --ltx-vae weights/ltx/vae --turbo-vaed weights/Turbo-VAED-LTX.pth \
+            --ltx-vae weights/ltx/vae --turbo-vaed weights/Turbo-VAED-LTX.pth --turbo-repo turbo \
             --presets "$PRESETS" --frames "$FRAMES" --output out/models
           ls -la out/models
           du -sh out/models
@@ -112,7 +116,7 @@ jobs:
         run: |
           python scripts/convert/validate_official.py \
             --official-repo official --transformer weights/hybrid_371.pth \
-            --ltx-vae weights/ltx/vae --turbo-vaed weights/Turbo-VAED-LTX.pth \
+            --ltx-vae weights/ltx/vae --turbo-vaed weights/Turbo-VAED-LTX.pth --turbo-repo turbo \
             --models out/models --image test_input.png --report out/validation_official.json
 
       - name: Generate and verify videos

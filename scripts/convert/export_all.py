@@ -7,6 +7,7 @@ Inputs (all downloaded by the caller, see .github/workflows/android.yml):
   --ltx-vae         dir with config.json + diffusion_pytorch_model.safetensors
                     (hf: Lightricks/LTX-Video, subfolder vae)
   --turbo-vaed      Turbo-VAED-LTX.pth        (hf: hustvl/Turbo-VAED)
+  --turbo-repo      checkout of https://github.com/hustvl/Turbo-VAED (reference decoder code)
 
 Output directory layout (copy it 1:1 to the phone):
   models_manifest.json
@@ -69,6 +70,7 @@ def main(argv=None):
     ap.add_argument("--transformer", required=True)
     ap.add_argument("--ltx-vae", required=True)
     ap.add_argument("--turbo-vaed", required=True)
+    ap.add_argument("--turbo-repo", required=True, help="checkout of https://github.com/hustvl/Turbo-VAED")
     ap.add_argument("--output", required=True)
     ap.add_argument("--presets", default="256p,360p,480p,720p")
     ap.add_argument("--orientations", default="landscape,portrait")
@@ -98,7 +100,7 @@ def main(argv=None):
     report["transformer_load"] = load_report
     ltx = vae_mod.load_ltx_vae(args.ltx_vae)
     encoder = vae_mod.LtxEncoder(ltx).eval()
-    decoder = vae_mod.load_turbo_decoder(args.official_repo, args.turbo_vaed).eval()
+    decoder = vae_mod.load_turbo_reference(args.turbo_repo, args.turbo_vaed)
     report["vae_scaling_factor"] = encoder.scaling_factor
     report["timing_s"]["load"] = round(time.time() - t0, 1)
 

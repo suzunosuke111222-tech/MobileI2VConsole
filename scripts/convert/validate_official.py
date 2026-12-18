@@ -66,6 +66,7 @@ def main(argv=None):
     ap.add_argument("--transformer", required=True)
     ap.add_argument("--ltx-vae")
     ap.add_argument("--turbo-vaed")
+    ap.add_argument("--turbo-repo")
     ap.add_argument("--models", help="exported ONNX dir (for checks 5-6)")
     ap.add_argument("--image", help="test image for check 6")
     ap.add_argument("--e2e-preset", default="256p")
@@ -152,7 +153,7 @@ def main(argv=None):
                 raise AssertionError("ONNX fp32 loop deviates from official sampler")
 
         # 6. end to end torch vs onnx
-        if args.image and args.ltx_vae and args.turbo_vaed:
+        if args.image and args.ltx_vae and args.turbo_vaed and args.turbo_repo:
             entry = run_pipeline.find_preset(manifest, args.e2e_preset, "landscape")
             p = spec.Preset(entry["name"], "landscape", entry["latent_h"], entry["latent_w"], entry["out_h"], entry["out_w"])
             rgb = run_pipeline.prepare_image(args.image, p)
@@ -160,7 +161,7 @@ def main(argv=None):
             frames_onnx, z_onnx, _ = run_pipeline.generate(mdir, entry, args.e2e_frames, rgb, seed, flow,
                                                            "flow_euler", args.e2e_steps, "fp32", log=lambda *_: None)
             enc = vae_mod.LtxEncoder(vae_mod.load_ltx_vae(args.ltx_vae)).eval()
-            dec = vae_mod.load_turbo_decoder(args.official_repo, args.turbo_vaed).eval()
+            dec = vae_mod.load_turbo_reference(args.turbo_repo, args.turbo_vaed)
             Tt = spec.latent_frames(args.e2e_frames)
             gm = official.GenericMobileI2V(model, (Tt, p.latent_h, p.latent_w)).eval()
             rng = spec.SplitMixNormal(seed)
