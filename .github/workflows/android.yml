@@ -38,7 +38,7 @@ on:
         default: "256p,360p,480p"
   push:
     branches: [main, offline-android-port]
-    paths-ignore: ["**.md"]
+    paths-ignore: ["**.md", "scripts/convert/diagnose_vae.py", ".github/workflows/diagnose.yml"]
   pull_request:
 
 env:

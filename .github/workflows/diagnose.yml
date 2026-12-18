@@ -1,0 +1,44 @@
+name: diagnose-vae
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [offline-android-port]
+    paths: ["scripts/convert/diagnose_vae.py", ".github/workflows/diagnose.yml"]
+
+env:
+  OFFICIAL_REPO: https://github.com/hustvl/MobileI2V.git
+  OFFICIAL_COMMIT: 0063740743d06a60796242e650d7df8ba0a1b920
+
+jobs:
+  vae:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: scripts/convert/requirements.txt
+      - run: pip install -r scripts/convert/requirements.txt
+      - run: |
+          git init official && cd official && git remote add origin "$OFFICIAL_REPO"
+          git fetch --depth 1 origin "$OFFICIAL_COMMIT" && git checkout FETCH_HEAD
+      - uses: actions/cache@v4
+        with:
+          path: weights
+          key: weights-hybrid371-turboLTX-ltxvae-v1
+      - run: |
+          python - <<'EOF'
+          from huggingface_hub import hf_hub_download, snapshot_download
+          hf_hub_download("hustvl/MobileI2V", "hybrid_371.pth", local_dir="weights")
+          hf_hub_download("hustvl/Turbo-VAED", "Turbo-VAED-LTX.pth", local_dir="weights")
+          snapshot_download("Lightricks/LTX-Video", allow_patterns=["vae/*"], local_dir="weights/ltx")
+          EOF
+      - run: python -c "from PIL import Image; Image.open('official/asset/videos/video1.gif').convert('RGB').save('test_input.png')"
+      - run: |
+          for p in 360p 720p; do
+            python scripts/convert/diagnose_vae.py --official-repo official --ltx-vae weights/ltx/vae \
+              --turbo-vaed weights/Turbo-VAED-LTX.pth --image test_input.png --preset $p
+          done
