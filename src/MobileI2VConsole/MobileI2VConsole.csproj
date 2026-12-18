@@ -34,7 +34,7 @@
     <!-- Optional bundled models. LogicalName is always "models/<file>" with a
          forward slash (the old "%(RecursiveDir)" produced "models\x.onnx" on
          Windows builds, which Android could never open). -->
-    <MauiAsset Include="Resources\Raw\models\*.onnx;Resources\Raw\models\*.bin;Resources\Raw\models\models_manifest.json"
+    <MauiAsset Include="Resources\Raw\models\*.onnx;Resources\Raw\models\*.bin;Resources\Raw\models\*.json"
                LogicalName="models/%(Filename)%(Extension)" />
   </ItemGroup>
 
