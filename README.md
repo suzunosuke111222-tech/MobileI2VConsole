@@ -1,477 +1,266 @@
-# MobileI2V Console
+# MobileI2V Console — 完全オフライン Android 版
 
-**On-device image-to-video generation for Android.** Converts static images into 720p H.264 MP4 video using the MobileI2V diffusion model and Turbo-VAED video decoder, running entirely on-device via ONNX Runtime.
+[hustvl/MobileI2V](https://github.com/hustvl/MobileI2V) の画像→動画モデルを、Galaxy S21（Snapdragon 888 / RAM 8GB / ARM64）上で **ネットワークを一切使わず** 動かすための .NET MAUI アプリと、モデル変換・検証パイプラインです。
 
-[![Target](https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android)](https://developer.android.com)
-[![.NET](https://img.shields.io/badge/.NET-10.0-512BD4?logo=dotnet)](https://dotnet.microsoft.com)
-[![MAUI](https://img.shields.io/badge/MAUI-10.0-512BD4?logo=dotnet)](https://learn.microsoft.com/dotnet/maui)
-[![ONNX Runtime](https://img.shields.io/badge/ONNX%20Runtime-1.27.0-005CED?logo=onnx)](https://onnxruntime.ai)
-[![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
+- 推論は端末内の ONNX Runtime（CPU / NNAPI）のみ。アプリには `INTERNET` 権限がありません（CI で APK を検査）。
+- モデル重みのダウンロードは **GitHub Actions でのビルド時だけ**（Hugging Face から）。外部 API・クラウド推論・自前 VPS は使いません。
+- 未検証の箇所は「[検証状況](#検証状況)」に明記しています。
 
 ---
 
-## Overview
+## 目次
 
-MobileI2V Console brings the [MobileI2V](https://huggingface.co/hustvl/MobileI2V) image-to-video diffusion model to Android devices. It combines a lightweight UNet with a 2-step turbo diffusion schedule and the Turbo-VAED video decoder to produce short 720p video clips from a single image and optional text prompt.
-
-**Key features:**
-
-- **Fully on-device** — no cloud API calls. All inference runs locally via ONNX Runtime.
-- **Image-to-video** — pick an image from your gallery or camera, optionally describe the desired motion with text.
-- **720p output** — 17 frames at 17 FPS, encoded to H.264 MP4 via Android MediaCodec.
-- **Prompt templates** — quick-select motion descriptions (gentle motion, zoom, pan, etc.).
-- **MVVM architecture** — built with .NET MAUI and CommunityToolkit.Mvvm.
-- **Cancelable pipeline** — progress reporting and cancellation at every step.
+1. [公式実装との差異（調査結果）](#公式実装との差異調査結果)
+2. [現在のパイプライン](#現在のパイプライン)
+3. [検証状況](#検証状況)
+4. [GitHub Actions](#github-actions)
+5. [スマホへの導入手順（APK + モデル）](#スマホへの導入手順apk--モデル)
+6. [アプリの設定項目](#アプリの設定項目)
+7. [RAM と速度の目安](#ram-と速度の目安)
+8. [ローカルでの変換・検証](#ローカルでの変換検証)
+9. [リポジトリ構成](#リポジトリ構成)
 
 ---
 
-## Architecture
+## 公式実装との差異（調査結果）
 
-The app follows the MVVM pattern with dependency injection. The inference pipeline runs four ONNX models in sequence, then encodes the output frames to video.
+照合元: `hustvl/MobileI2V` @ `0063740`（`scripts/inference_i2v.py`, `diffusion/model/nets/mobiledit.py`, `diffusion/flow_euler_sampler.py`, `configs/mobilei2v_config/MobileI2V_300M_img512.yaml`, 公式の端末向け実装 `deployment/coreml/*`, `deployment/ios/MobileI2V/VideoPipeline.swift`）。
+
+| 項目 | 旧 Android 移植版 | 公式実装 | 本版 |
+|---|---|---|---|
+| VAE | 4ch・空間 1/8 の画像 VAE を想定（512×512 → 4×64×64）、4ch を 128ch に「タイル複製」 | LTX-Video VAE: **128ch、空間 1/32、時間 1/8**、`scaling_factor = 1.0` | 公式どおり。エンコーダは LTX-Video VAE、デコーダは公式の Turbo-VAED-LTX |
+| 潜在テンソル形状 | `[1,128,17,64,64]`（17 潜在フレーム） | `[1,128,3,23,40]`（17 フレーム = 潜在 3 フレーム、720p は 736×1280 にパディング） | 公式どおり。フレーム数 = 8×(潜在T−1)+1 |
+| サンプラー | 「DDIM」風の独自式、alpha/sigma は根拠のない固定値、timestep 999/499 (int64) | Flow matching（速度予測）+ `FlowMatchEulerDiscreteScheduler(shift=3.0)`、既定 30 ステップ。各ステップ後に**先頭潜在フレームを画像潜在で上書き**。`cond_mask` で先頭フレームの timestep を 0 に | 公式どおり（diffusers と数値照合）。iOS デモの 2 ステップ蒸留スケジュール `[1000,760]` も選択可 |
+| flow_score（動きの強さ） | なし | モデル入力。`test.sh` は 2.0 | 入力として実装（既定 2.0） |
+| テキスト条件付け | Qwen2-0.5B（~2GB）に **UTF-8 バイト列をトークン ID として**入力、出力は UNet に渡されていない | 公開ハイブリッドモデルは **cross-attention を持たない**（`SanaBlock_cross` の cross_attn がコメントアウト）。プロンプトは出力に影響しない。CFG 4.5 も cond=uncond 扱いで無効 | テキストエンコーダを削除（RAM ~2GB 削減）、CFG も省略（計算半減）。CI で「y を変えても出力が同一」「CFG 付き公式サンプラーと一致」を数値確認 |
+| デコーダ | 1 フレームずつ別々に「4×64×64 → 1280×720」 | Turbo-VAED（3D、全フレーム一括）`[1,128,3,23,40] → [1,3,17,736,1280]`、上端 720 行に切り出し | 公式どおり |
+| モデル入手先 | `huggingface.co/hustvl/MobileI2V/resolve/main/vae_encoder.onnx` 等 — **存在しない**（HF にあるのは `hybrid_371.pth` のみ） | — | HTTP ダウンロードを削除。CI で変換した ONNX を端末にコピー or APK 同梱 |
+| `Resources/Raw/models` の読込 | アセットは `models/xxx.onnx`（Windows ビルドでは `models\xxx.onnx`）なのにルートの `xxx.onnx` を開いていた。manifest も `models\\...` | — | `LogicalName="models/%(Filename)%(Extension)"` に固定、`models/` プレフィックスで読込・内部ストレージへ展開 |
+| 変換スクリプト | Qwen2 と 4ch VAE 前提。`model_cache/hybrid_371.pth` は 135 バイトの LFS ポインタで実重みではない | — | 公式コードを直接 import して変換（後述）。全グラフを ORT で実行して PyTorch と比較 |
+| その他の不具合 | `PageBackgroundColor` 未定義（起動時 XAML 例外）、MediaElement に ImageSource をバインド、H.264 入力の色形式が TI 専用値・U/V 逆、`OpenSans` フォント未同梱 | — | 修正 |
+
+### 公式コードに当てた変更（エクスポート用パッチ）
+
+公式の PyTorch コードは 3×23×40（17 フレーム・720p）以外の形状で動かないハードコードがあるため、**公式モジュールを import したうえで**、次の差し替えだけを行っています（`scripts/convert/mobilei2v_onnx/official.py` の `PATCHES`）。
+
+1. `Mobiledit.forward` のトークン数 `2760` 固定 → `T*H*W`
+2. `LiteLA` の RoPE 格子を N からの表引き → 実際の (T,H,W)
+3. 全体注意 2 層の RoPE 格子 3×23×40 固定 → 実際の (T,H,W)
+4. 注意重みの `.half()` を削除（CPU で fp32 推論するため）
+5. GLUMBConv の 1×1 Conv を同じ重みの Linear で表現（int8 量子化を効かせるため、数学的に同一）
+6. 使われないキャプション経路を省略
+
+RoPE の補間係数は公式と同じ (1, 1.4375, 2.5) を全解像度で使用（公式 `LiteLA` の挙動と同じ）。
+3×23×40 では「パッチ版 == 公式 forward」を CI で数値確認します。
+
+### 解像度とフレーム数
+
+モデルは潜在空間で 32 の倍数を要求するため、公式の 720p（736 で計算して 720 に切り出し）と同じ方式です。
+
+| プリセット | 計算解像度 | 出力解像度 | 潜在 (h×w) |
+|---|---|---|---|
+| 256p | 256×448 | 256×448 | 8×14 |
+| 360p | 384×640 | 360×640 | 12×20 |
+| 480p | 480×864 | 480×864 | 15×27 |
+| 720p | 736×1280 | 720×1280 | 23×40（公式の学習解像度） |
+
+縦長（portrait）は幅と高さを入れ替えたものです。
+
+フレーム数は **9 と 17 のみ**（VAE の制約で 1+8k、公開モデルの学習は 17 フレーム）。9 フレーム（潜在 2 フレーム）は学習範囲外の短縮版で、品質は未評価です。25 フレーム以上は学習時の潜在長を超えるため提供していません。720p 以外の解像度も学習解像度外です（公式コード自体が 720p 前提）。
+
+---
+
+## 現在のパイプライン
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                         MobileI2V Console                        │
-│  ┌──────────┐    ┌──────────────┐    ┌──────────┐               │
-│  │ HomePage  │───▶│GenerationPage│───▶│ResultPage│               │
-│  │ (input)   │    │ (progress)   │    │ (preview)│               │
-│  └──────────┘    └──────────────┘    └──────────┘               │
-│       │                 │                    │                    │
-│  ┌────▼────────────────▼────────────────────▼───┐               │
-│  │           ViewModels (MVVM)                   │               │
-│  └────▲────────────────▲────────────────────▲───┘               │
-│       │                 │                    │                    │
-│  ┌────▼────────────────▼────────────────────▼───┐               │
-│  │        Services (DI Container)                │               │
-│  │ ┌──────────┐ ┌──────────┐ ┌────────────────┐ │               │
-│  │ │ModelMgr  │ │FileSvc   │ │InferenceOrch   │ │               │
-│  │ │(download)│ │(storage) │ │(pipeline)      │ │               │
-│  │ └──────────┘ └──────────┘ └───────┬────────┘ │               │
-│  │ ┌──────────┐ ┌──────────┐         │          │               │
-│  │ │MediaPckr │ │VideoEnc  │◀────────┘          │               │
-│  │ │(gallery) │ │(H.264)   │                    │               │
-│  │ └──────────┘ └──────────┘                    │               │
-│  └──────────────────────────────────────────────┘               │
-│                        │                                         │
-│  ┌─────────────────────▼───────────────────────────────────────┐ │
-│  │              ONNX Runtime Inference Pipeline                  │ │
-│  │  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌─────────────┐ │ │
-│  │  │VAE Enc.  │  │Qwen2-0.5B│  │MobileI2V │  │Turbo-VAED   │ │ │
-│  │  │img→latent│  │txt→emb   │  │UNet      │  │Dec. latent→ │ │ │
-│  │  │  ~50MB   │  │  ~900MB  │  │denoise   │  │frame        │ │ │
-│  │  │          │  │          │  │  ~540MB  │  │  ~50MB      │ │ │
-│  │  └──────────┘  └──────────┘  └────┬─────┘  └─────────────┘ │ │
-│  │                                   │                         │ │
-│  │                                   ▼ 17 latent frames        │ │
-│  │                          ┌──────────────────┐               │ │
-│  │                          │Android MediaCodec│               │ │
-│  │                          │H.264 → MP4 mux   │               │ │
-│  │                          └──────────────────┘               │ │
-│  └─────────────────────────────────────────────────────────────┘ │
-└─────────────────────────────────────────────────────────────────┘
+画像 ─SkiaSharp でリサイズ(cover/stretch)→ [-1,1]
+  └ VAE エンコーダ (LTX)      [1,3,1,H,W] → 平均/標準偏差 [1,128,1,h,w] → 事後分布からサンプル
+ノイズ [1,128,T,h,w]（SplitMix64+Box-Muller、Python と同一系列）、先頭フレーム ← 画像潜在
+  └ Transformer (MobileI2V hybrid, 270M)  × N ステップ  x ← x + (σ[i+1]−σ[i])·v, 先頭フレーム再上書き
+  └ Turbo-VAED デコーダ       [1,128,T,h,w] → [1,3,F,H,W] → 上端/左端で切り出し
+  └ MediaCodec H.264 → MP4（17 fps）
 ```
 
-### Inference Pipeline (6 steps)
-
-| Step | Model | Input | Output | Purpose |
-|------|-------|-------|--------|---------|
-| 1 | VAE Encoder | Image (720p RGBA) | 4×64×64 latent | Compress image to latent space |
-| 2 | Qwen2-0.5B Encoder | Text prompt (tokens) | 768-d embeddings | Encode text conditioning |
-| 3 | MobileI2V UNet (step 1) | Latent + embeddings | Denoised latent | 1st diffusion denoising step |
-| 4 | MobileI2V UNet (step 2) | Latent + embeddings | 17 latent frames | 2nd denoising step (turbo shortcut) |
-| 5 | Turbo-VAED Decoder | Per-frame latent | 1280×720 RGBA (×17) | Decode each latent to video frame |
-| 6 | Android MediaCodec | 17 RGBA frames | H.264 MP4 @ 17 FPS | Encode and mux to video file |
-
-The UNet uses a 2-step turbo diffusion schedule (instead of the usual 25-50 steps), making it feasible for on-device inference while retaining reasonable quality.
+各段のモデルは 1 つずつ読み込み、次の段の前に解放します（ピーク RAM ≒ 最大の 1 モデル + その中間テンソル）。
+同じアルゴリズムが C#（`src/MobileI2V.Core/I2VPipeline.cs`）と Python（`scripts/convert/run_pipeline.py`）にあり、CI で両者の出力フレームを比較します。
 
 ---
 
-## Prerequisites
+## 検証状況
 
-### Build Requirements
+**正直な現状**: このブランチのコードを書いた環境では Hugging Face への接続・PyTorch・.NET SDK が使えなかったため、**実モデルでの変換・推論・APK ビルドはまだ一度も実行されていません**。それらはすべて GitHub Actions のワークフローとして用意してあり、最初の実行で初めて検証されます。
 
-- [.NET SDK 10.0](https://dotnet.microsoft.com/download/dotnet/10.0) or later
-- Android SDK (API 26+), installed via Visual Studio or the [Android SDK Manager](https://developer.android.com/studio/command-line/sdkmanager)
-- For Windows: Visual Studio 2022+ with the **Mobile development with .NET** workload
-- For macOS: Visual Studio for Mac or `dotnet` CLI with Android workloads
+| 内容 | 状態 |
+|---|---|
+| 乱数系列（Python ベクトル版 == C# と同じ逐次アルゴリズム）、スケジュール値、uint8 丸め、動画検証スクリプト | 作成環境で実行済み（合成データ） |
+| 公式重みの ONNX 変換、各グラフの ORT vs PyTorch 比較（PSNR ≥ 40dB） | CI `convert` ジョブで実施 — **未実行** |
+| パッチ版 transformer == 公式 forward（3×23×40）、テキスト非依存、公式サンプラー(CFG 付き)との一致、ONNX ループとの一致、torch↔ONNX の end-to-end 一致 | CI `validate_official.py` — **未実行** |
+| 実画像（公式デモ動画の 1 フレーム目）から 256p〜720p・9/17 フレーム・fp32/int8・縦横の動画生成と検証（フレーム数・解像度・先頭フレームの入力一致・動きの有無・破綻フレームなし） | CI `run_video_tests.sh` — **未実行** |
+| C# パイプライン（Linux 上）と Python の出力一致（PSNR ≥ 40dB） | CI `parity` ジョブ — **未実行** |
+| ARM64 APK のビルド、`arm64-v8a` の ORT ライブラリ同梱、INTERNET 権限なし | CI `apk` ジョブ — **未実行** |
+| **Galaxy S21 実機**での動作・速度・RAM・NNAPI・MediaCodec エンコード | **未検証**（CI では ARM64 実機/エミュレータを動かせないため） |
+| 生成品質（主観評価）、int8 量子化による画質劣化の許容性 | **未評価**（CI は数値と自動チェックのみ。int8 の PSNR は manifest の `export_report` に記録） |
+| `hybrid_371.pth` が 2 ステップ蒸留済みか | **不明**。公式 HF に説明なし。既定は公式 `test.sh` と同じ flow_euler 30 ステップ。`distilled2` は iOS デモの設定で、このチェックポイントで品質が出るかは未確認 |
 
-### Model Conversion Requirements
-
-- Python 3.10 or later
-- See `scripts/convert/requirements.txt` for Python dependencies
-
-### Runtime Requirements
-
-- Android device or emulator running **Android 8.0 (API 26) or later**
-- ~2.5 GB of free storage for downloaded models
-- ~2 GB of RAM recommended (model inference is memory-intensive)
+実機で確認すべき点は「[RAM と速度の目安](#ram-と速度の目安)」も参照してください。
 
 ---
 
-## Setup & Build
+## GitHub Actions
 
-### 1. Clone the repository
+`.github/workflows/android.yml`（`workflow_dispatch` / push / PR）
+
+| ジョブ | 内容 | 成果物 |
+|---|---|---|
+| `convert` | 公式リポジトリ（固定コミット）と重みを取得 → ONNX 変換・int8 量子化 → 公式実装との照合 → 実画像から動画生成・自動検証 | `validation-and-videos`（検証 JSON・mp4・サマリ）、`mobilei2v-models-int8`（端末用）、`mobilei2v-models-full`（fp32 含む） |
+| `parity` | C# パイプラインを Linux で実行し、Python 出力と比較。Core の単体テスト | `csharp-parity` |
+| `apk` | MAUI Android、Release、`android-arm64` の APK（デバッグ鍵で署名） | `MobileI2V-android-arm64-apk` |
+| `apk-bundled` | `bundle_models=true` のとき、int8 モデルを同梱した APK | `MobileI2V-android-arm64-apk-with-models` |
+
+実行方法: GitHub の **Actions → convert-validate-build → Run workflow**。入力でプリセット・フレーム数・生成テスト内容を変えられます。`convert` は 2〜4 時間程度かかる見込みです（GitHub ホストランナー、CPU のみ、未計測）。
+
+注意:
+- 成果物のモデルは数 GB あります。非公開リポジトリでは Actions のストレージ容量を消費します。
+- モデル重みのライセンス（MobileI2V / Turbo-VAED / LTX-Video VAE）は各配布元で確認してください。成果物を公開配布する前に特に注意が必要です。
+
+---
+
+## スマホへの導入手順（APK + モデル）
+
+### 1. 成果物を入手
+
+Actions の実行結果ページから次をダウンロードして展開します。
+
+- `MobileI2V-android-arm64-apk` → `com.mobilei2v.console-Signed.apk`
+- `mobilei2v-models-int8` → `models_manifest.json`, `*.onnx`, `*.bin`
+
+### 2. APK をインストール
+
+**PC + USB（推奨）**
+
+1. S21 で「設定 → 端末情報 → ソフトウェア情報 → ビルド番号」を 7 回タップして開発者向けオプションを有効化
+2. 「設定 → 開発者向けオプション → USB デバッグ」をオン
+3. PC に [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools) を入れて USB 接続し、端末側で接続を許可
+4. インストール:
+   ```bash
+   adb install -r com.mobilei2v.console-Signed.apk
+   ```
+
+**PC なし**: APK を端末に転送し、ファイルアプリ（マイファイル）から開いて「この提供元のアプリを許可」を有効にしてインストール。
+
+> デバッグ鍵での署名のため、Play プロテクトの警告が出る場合があります。以前の版を別の鍵で入れていた場合は一度アンインストールしてください。
+
+### 3. モデルを配置
+
+アプリを一度起動して閉じたあと（専用フォルダが作られます）:
 
 ```bash
-git clone <repo-url>
-cd MobileI2VConsole
+adb shell mkdir -p /sdcard/Android/data/com.mobilei2v.console/files/models
+adb push mobilei2v-models-int8/. /sdcard/Android/data/com.mobilei2v.console/files/models/
 ```
 
-### 2. Restore NuGet packages
+アプリ画面の「Model folder」にも同じパスが表示されます。Android 11 以降はファイルアプリから `Android/data` に書き込めないことが多いため、`adb push` を使ってください。PC がない場合は `apk-bundled` の APK（モデル同梱、初回起動時に内部ストレージへ展開）を使います。
+
+容量を減らしたい場合は、必要なプリセットだけにできます:
 
 ```bash
-dotnet restore
+python scripts/convert/make_bundle.py --src mobilei2v-models-full --dst small \
+    --presets 256p,360p --frames 17 --precision int8
 ```
 
-### 3. Build the Android app
+### 4. 生成
+
+1. 「Re-check models」で `Models ready` になることを確認
+2. Gallery / Camera で画像を選択
+3. まずは **360p / 17 frames / flow_euler 30 steps / cpu / auto(int8)** を推奨
+4. Generate → 完了後「View Result」で再生、Share / Save（`Movies/MobileI2V`）
+
+機内モードでも動作する設計です（アプリに INTERNET 権限がないため、通信は OS レベルで不可能）。
+
+---
+
+## アプリの設定項目
+
+| 設定 | 値 | 説明 |
+|---|---|---|
+| Resolution | 256p / 360p / 480p / 720p | モデルセットに含まれるものだけ表示 |
+| Frames | 9 / 17 | 17 が学習時の長さ |
+| Orientation | auto / landscape / portrait | auto は画像の縦横比で選択 |
+| Fit | cover / stretch | cover = 拡大して中央切り抜き、stretch = 公式スクリプト同様の単純リサイズ |
+| Sampler | flow_euler / distilled2 | flow_euler = 公式（ステップ数可変、既定 30）、distilled2 = iOS デモの 2 ステップ |
+| Flow score | 0〜5 | 動きの強さ条件（公式 2.0） |
+| Backend | cpu / nnapi / nnapi-fp16 | NNAPI は失敗時に自動で CPU にフォールバック（ログに記録） |
+| Precision | auto / int8 / fp32 | auto = CPU なら int8、NNAPI なら fp32（NNAPI は動的量子化演算を実行できないため） |
+| Seed | 整数 | 同じ設定・同じシードなら同じ動画 |
+
+生成画面の下部に、各モデルが実際にどのバックエンドで動いたかと所要時間が表示されます。
+
+---
+
+## RAM と速度の目安
+
+**実機では未計測**です。以下は重みサイズからの見積もりと設計上の対策です。
+
+- Transformer: 約 2.7 億パラメータ。fp32 約 1.07GB、int8 約 0.3GB 前後（量子化対象は MatMul）。
+- 段ごとに 1 モデルだけ読み込み、`EnableCpuMemArena=false` と `use_device_allocator_for_initializers` で解放されたメモリを OS に返すよう設定。重みはページ境界に揃えた外部データ（mmap 可能な配置）。
+- AndroidManifest で `largeHeap=true`。
+- 720p はデコーダの中間テンソルが大きく（概算で 1GB 超）、全体注意層も 2760×2760×16 の注意行列（約 0.5GB）を作るため、8GB 端末ではメモリ不足の可能性があります。**最初は 360p/480p で試してください。**
+- NNAPI: Android 15 で非推奨。Snapdragon 888 で transformer 全体が NPU/GPU に載るかは未確認で、CPU より遅くなる場合もあります。
+
+---
+
+## ローカルでの変換・検証
+
+Python 3.11、CPU のみで動きます（RAM 16GB 以上推奨、720p を含めると数時間）。
 
 ```bash
-dotnet build -f net10.0-android
+git clone https://github.com/hustvl/MobileI2V official && git -C official checkout 0063740743d06a60796242e650d7df8ba0a1b920
+pip install -r scripts/convert/requirements.txt
+python - <<'EOF'
+from huggingface_hub import hf_hub_download, snapshot_download
+hf_hub_download("hustvl/MobileI2V", "hybrid_371.pth", local_dir="weights")
+hf_hub_download("hustvl/Turbo-VAED", "Turbo-VAED-LTX.pth", local_dir="weights")
+snapshot_download("Lightricks/LTX-Video", allow_patterns=["vae/*"], local_dir="weights/ltx")
+EOF
+python scripts/convert/export_all.py --official-repo official --transformer weights/hybrid_371.pth \
+    --ltx-vae weights/ltx/vae --turbo-vaed weights/Turbo-VAED-LTX.pth \
+    --presets 256p,360p --frames 17 --output out/models
+python scripts/convert/validate_official.py --official-repo official --transformer weights/hybrid_371.pth \
+    --ltx-vae weights/ltx/vae --turbo-vaed weights/Turbo-VAED-LTX.pth --models out/models \
+    --image your.jpg --report out/validation.json
+python scripts/convert/run_pipeline.py --models out/models --image your.jpg --preset 360p --precision int8 --out out/run
+python scripts/convert/verify_video.py out/run/video.mp4 --frames 17 --width 640 --height 360 \
+    --input-rgb out/run/input.rgb --input-size 384x640
 ```
 
-The APK/AAB will be produced in `src/MobileI2VConsole/bin/Release/net10.0-android/`.
-
-> **Note:** The first build may take several minutes as NuGet restores and the .NET MAUI Android workload is prepared. Subsequent builds are faster.
-
-### 4. Convert models to ONNX (required before first run)
-
-The app needs four ONNX models downloaded from HuggingFace and converted. Run the conversion script:
+C# 版を PC で同じ入力に対して動かす:
 
 ```bash
-# Set up Python environment
-cd scripts/convert
-python -m venv venv
-source venv/bin/activate    # On Windows: .\venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-
-# Run conversion (downloads models from HuggingFace and exports to ONNX)
-python convert_all.py --output ../../src/MobileI2VConsole/Resources/Raw/models/
-
-# For mobile-optimized ORT format (smaller, faster):
-python convert_all.py --output ../../src/MobileI2VConsole/Resources/Raw/models/ --optimize
-```
-
-This script creates a `models_manifest.json` alongside the ONNX files. The app reads this manifest on startup to locate and verify the models.
-
-**What this does:**
-
-| Step | Action |
-|------|--------|
-| Phase 1 | Downloads VAE Encoder from HuggingFace, exports to ONNX |
-| Phase 2 | Downloads Qwen2-0.5B text encoder, exports to ONNX |
-| Phase 3 | Downloads MobileI2V UNet, exports to ONNX |
-| Phase 4 | Downloads Turbo-VAED Decoder, exports to ONNX |
-| Post | Generates `models_manifest.json` with SHA256 hashes and file sizes |
-
-> **Note:** The Qwen2-0.5B encoder is ~900 MB. Download time depends on your internet connection. The `--optimize` flag additionally produces ORT-format models for reduced size and faster load times.
-
----
-
-## Running the App
-
-### From the CLI
-
-```bash
-dotnet build -t:Run -f net10.0-android
-```
-
-This builds and deploys the app to a connected device or running emulator. The `-t:Run` flag launches the app automatically.
-
-### From Visual Studio
-
-1. Open `MobileI2VConsole.sln`
-2. Set the target to **Android** (not Windows or any other framework)
-3. Select a connected device or Android emulator from the run dropdown
-4. Press **F5** to build and deploy
-
-### Manual APK deployment
-
-```bash
-# Build the APK
-dotnet publish -f net10.0-android -c Release
-
-# Install on connected device
-adb install src/MobileI2VConsole/bin/Release/net10.0-android/*-Signed.apk
-```
-
-### First Launch
-
-When the app starts for the first time, it checks for the presence of ONNX models in the app's data directory:
-
-1. **Model download screen** — If models are missing (e.g., on first install), the app shows a download button. The models are bundled in `Resources/Raw/models/` from the conversion step above.
-2. **Grant permissions** — The app requests gallery, camera, and storage permissions as needed.
-3. **Pick an image** — Tap the image area to select from gallery or camera.
-4. **Enter a prompt (optional)** — Describe the desired motion, or use one of the template chips.
-5. **Generate** — Tap the generate button. The pipeline takes approximately 10-30 seconds depending on device.
-
----
-
-## Project Layout
-
-```
-MobileI2VConsole/
-├── MobileI2VConsole.sln                          # Solution file
-│
-├── src/MobileI2VConsole/                         # Main app project
-│   ├── MobileI2VConsole.csproj                   # Project file (.NET MAUI Android)
-│   ├── MauiProgram.cs                            # DI container & app builder
-│   ├── App.xaml / App.xaml.cs                     # Application entry point
-│   ├── AppShell.xaml / AppShell.xaml.cs           # Shell navigation
-│   │
-│   ├── Models/                                   # Data contracts
-│   │   ├── GenerationRequest.cs                  #   Input: image, prompt, resolution
-│   │   ├── GenerationResult.cs                   #   Output: video path, status
-│   │   ├── GenerationProgress.cs                 #   Pipeline progress (step, frame)
-│   │   ├── ModelStatus.cs                        #   Download/load status per model
-│   │   └── PromptTemplate.cs                     #   Predefined prompt chip data
-│   │
-│   ├── Services/                                 # Business logic layer
-│   │   ├── IFileService.cs / FileService.cs      #   File I/O & app data directory
-│   │   ├── IModelManager.cs / ModelManagerService.cs    # Model download & loading
-│   │   ├── IMediaPickerService.cs / MediaPickerService.cs  # Gallery & camera access
-│   │   ├── IInferenceOrchestrator.cs / InferenceOrchestrator.cs  # Full pipeline orchestration
-│   │   └── IVideoEncoder.cs                      #   Video encoding abstraction
-│   │       ├── AndroidVideoEncoder.cs            #   Android MediaCodec H.264 encoder
-│   │       └── StubVideoEncoder.cs               #   Stub for non-Android targets
-│   │
-│   ├── ViewModels/                               # MVVM ViewModels
-│   │   ├── HomeViewModel.cs                      #   Image picker, prompt, launch
-│   │   ├── GenerationViewModel.cs                #   Pipeline progress & cancel
-│   │   └── ResultViewModel.cs                    #   Video preview & share
-│   │
-│   ├── Views/                                    # XAML pages
-│   │   ├── HomePage.xaml / .cs                   #   Image + prompt input
-│   │   ├── GenerationPage.xaml / .cs             #   Progress indicators
-│   │   └── ResultPage.xaml / .cs                 #   Video playback
-│   │
-│   ├── Converters/                               # XAML value converters
-│   │   ├── InverseBoolConverter.cs
-│   │   └── NotNullToBoolConverter.cs
-│   │
-│   ├── Resources/                                # App resources
-│   │   ├── AppIcon/                              #   App launcher icon
-│   │   ├── Splash/                               #   Splash screen
-│   │   ├── Images/                               #   Embedded images
-│   │   ├── Fonts/                                #   OpenSans fonts
-│   │   └── Raw/models/                           #   ONNX model files (after conversion)
-│   │
-│   └── Platforms/Android/                        # Android-specific code
-│       ├── AndroidManifest.xml                   #   Permissions & manifest config
-│       ├── MainActivity.cs                       #   Android activity entry point
-│       ├── MainApplication.cs                    #   Android application class
-│       └── AndroidVideoEncoder.cs                #   MediaCodec H.264 → MP4 encoder
-│
-├── scripts/convert/                              # Python ONNX conversion pipeline
-│   ├── requirements.txt                          #   Python dependencies
-│   ├── convert_all.py                            #   Orchestrator: converts all 4 models
-│   ├── convert_vae_encoder.py                    #   VAE Encoder → ONNX
-│   ├── convert_qwen2_encoder.py                  #   Qwen2-0.5B → ONNX
-│   ├── convert_mobilei2v_unet.py                 #   MobileI2V UNet → ONNX
-│   ├── convert_turbo_vaed.py                     #   Turbo-VAED Decoder → ONNX
-│   ├── common/                                   #   Shared conversion utilities
-│   ├── models/                                   #   Local model cache during conversion
-│   └── README.md                                 #   Conversion-specific docs
-│
-└── tests/
-    └── MobileI2VConsole.Tests/                   # xUnit test project
-        ├── MobileI2VConsole.Tests.csproj         #   Test project (xUnit + Moq)
-        └── ...                                   #   Test files
+dotnet run --project tools/MobileI2V.Cli -c Release -- --models out/models --raw-input out/run/input.rgb \
+    --preset 360p --frames 17 --precision int8 --steps 30 --seed 42 --out out/cs
+python scripts/convert/compare_frames.py out/cs/frames.rgb out/run/frames.rgb
 ```
 
 ---
 
-## Screens
+## リポジトリ構成
 
-### HomePage
-
-- **Image picker** — Two buttons: Gallery (opening the system photo picker) and Camera (capturing a new photo). Selected image is previewed in a rounded frame.
-- **Prompt input** — Text entry field for describing the desired motion (e.g., "waves crashing", "clouds drifting").
-- **Prompt templates** — Horizontal scrollable chips with common motion descriptions. Tapping a chip fills the prompt field.
-- **Model status** — Shows download progress and a "Download Models" button if models are not yet present.
-- **Generate button** — Launches the generation pipeline.
-
-### GenerationPage
-
-- **Step indicators** — Shows the current pipeline step (encoding, denoising, decoding, encoding video).
-- **Progress bar** — Overall progress across all pipeline steps.
-- **Frame counter** — Current frame being decoded / total frames.
-- **Cancel button** — Aborts the pipeline and returns to HomePage.
-
-### ResultPage
-
-- **Video preview** — Plays the generated MP4 using `MediaElement`.
-- **Share button** — Shares the video via the Android share sheet.
-- **Save button** — Saves the video to the device gallery.
-- **Generate new** — Returns to HomePage to start again.
-
----
-
-## Pipeline Detail
-
-### Step 1: VAE Encoder
-
-The VAE encoder compresses the 1280×720 RGBA input image into a 4-channel 64×64 latent representation. This reduces the data volume by ~99.9% before the diffusion process.
-
-```csharp
-// Conceptual: image → latent tensor
-float[] latent = vaeEncoder.Run(imageTensor);  // shape: [1, 4, 64, 64]
+```
+.github/workflows/android.yml        変換・検証・APK ビルド
+scripts/convert/
+  export_all.py                      公式重み → ONNX（共有重み .bin、int8）
+  validate_official.py               公式実装との数値照合
+  run_pipeline.py                    Python 版パイプライン（動画生成）
+  verify_video.py / compare_frames.py
+  make_bundle.py                     端末用サブセット作成
+  mobilei2v_onnx/spec.py             形状・プリセット・乱数・スケジュール（C# と同一）
+  mobilei2v_onnx/official.py         公式モデル読込とエクスポート用パッチ
+  mobilei2v_onnx/vae.py              LTX エンコーダ / 公式 Turbo-VAED デコーダ
+scripts/ci/run_video_tests.sh
+src/MobileI2V.Core/                  プラットフォーム非依存の推論コア（C#）
+src/MobileI2VConsole/                MAUI Android アプリ
+tools/MobileI2V.Cli/                 CI 用の C# 実行ハーネス
+tests/MobileI2V.Core.Tests/          Core の単体テスト
 ```
 
-### Step 2: Qwen2-0.5B Text Encoder
-
-The text prompt is tokenized and passed through the Qwen2-0.5B transformer to produce a 768-dimensional embedding vector that conditions the diffusion process. If no prompt is provided, an empty/null embedding is used.
-
-```csharp
-float[] textEmbedding = qwen2Encoder.Run(tokenizedPrompt);  // shape: [1, 768]
-```
-
-### Step 3-4: MobileI2V UNet (2-step turbo diffusion)
-
-The UNet performs two denoising steps (a "turbo" shortcut vs. the typical 25-50 steps):
-
-1. **Step 1:** Takes the image latent + text embedding + noise, produces a partially denoised latent.
-2. **Step 2:** Takes the step 1 output + text embedding, produces the final 17-frame latent tensor.
-
-The output is a tensor of shape `[17, 4, 64, 64]` — 17 latent frames, each 4×64×64.
-
-```csharp
-float[] noisyLatent = AddNoise(imageLatent);
-float[] step1 = mobileI2VUnet.Run(noisyLatent, textEmbedding);     // step 1
-float[] step2 = mobileI2VUnet.Run(step1, textEmbedding);           // step 2
-// step2 shape: [17, 4, 64, 64] — 17 latent frames
-```
-
-### Step 5: Turbo-VAED Decoder
-
-Each of the 17 latent frames is decoded from latent space to a full 1280×720 RGBA image. The Turbo-VAED decoder is optimized for video and processes all 17 frames sequentially.
-
-```csharp
-byte[][] frames = new byte[17][];
-for (int i = 0; i < 17; i++)
-{
-    frames[i] = turboVaedDecoder.Run(step2[i]);  // [4,64,64] → [1280*720*4] RGBA
-}
-```
-
-### Step 6: Android MediaCodec H.264 Encoder
-
-The raw RGBA frames are converted to NV12 (YUV420 semi-planar) format and fed to Android's `MediaCodec` H.264 encoder. The encoder muxes the output into an MP4 container at 17 FPS with a 4 Mbps bitrate.
-
-```csharp
-string videoPath = await videoEncoder.EncodeFramesAsync(
-    frames, outputPath, width: 1280, height: 720, fps: 17);
-```
-
----
-
-## Models
-
-All models are sourced from HuggingFace and converted to ONNX format via the Python scripts in `scripts/convert/`.
-
-| Model | Source | Format | Size | Input | Output |
-|-------|--------|--------|------|-------|--------|
-| VAE Encoder | [hustvl/MobileI2V](https://huggingface.co/hustvl/MobileI2V) | ONNX | ~50 MB | 1280×720 RGBA image | 4×64×64 latent |
-| Qwen2-0.5B Encoder | [hustvl/MobileI2V](https://huggingface.co/hustvl/MobileI2V) | ONNX | ~900 MB | Tokenized text | 768-d embedding |
-| MobileI2V UNet | [hustvl/MobileI2V](https://huggingface.co/hustvl/MobileI2V) | ONNX | ~540 MB | Latent + embedding + noise | 17×4×64×64 latent |
-| Turbo-VAED Decoder | [hustvl/Turbo-VAED](https://huggingface.co/hustvl/Turbo-VAED) | ONNX | ~50 MB | 4×64×64 latent | 1280×720 RGBA |
-
-**Total model storage:** ~1.5 GB (ONNX) or ~1.2 GB (ORT-optimized).
-
----
-
-## Android Permissions
-
-The following permissions are declared in `AndroidManifest.xml`:
-
-| Permission | Purpose | Required When |
-|------------|---------|---------------|
-| `INTERNET` | Model download from HuggingFace | First launch / model update |
-| `ACCESS_NETWORK_STATE` | Network availability check | First launch / model update |
-| `READ_MEDIA_IMAGES` | Gallery image picker | Android 13+ (API 33+) |
-| `READ_EXTERNAL_STORAGE` | Gallery image picker | Android 8-12 (API 26-32) |
-| `CAMERA` | Photo capture | When using camera input |
-| `WRITE_EXTERNAL_STORAGE` | Save video to gallery | When saving result |
-
-On Android 13+ (API 33+), the system requests `READ_MEDIA_IMAGES` at runtime. On older versions, `READ_EXTERNAL_STORAGE` is requested instead. The app uses the modern photo picker where available, which may not require storage permissions at all.
-
----
-
-## Development
-
-### Adding a new model
-
-1. **Write a converter** — Create a Python script in `scripts/convert/` (e.g., `convert_my_model.py`) that downloads the model from HuggingFace and exports it to ONNX.
-2. **Register in the pipeline** — Add the converter to `convert_all.py` and update `ModelManagerService.cs` to load the new ONNX model.
-3. **Add to manifest** — Update `GenerationProgress.cs` if the model adds new pipeline steps, and update the progress UI in `GenerationPage.xaml`.
-
-### Running tests
-
-```bash
-dotnet test tests/MobileI2VConsole.Tests
-```
-
-Tests use **xUnit** with **Moq** for service mocking and **coverlet** for code coverage.
-
-```bash
-# With coverage report
-dotnet test tests/MobileI2VConsole.Tests /p:CollectCoverage=true
-```
-
-### Code style
-
-- The project uses nullable reference types (`<Nullable>enable</Nullable>` in csproj).
-- All public services use interface/implementation separation (`IFoo` + `FooService`).
-- ViewModels use `CommunityToolkit.Mvvm` source generators (`[ObservableProperty]`, `[RelayCommand]`).
-- DI registration is centralized in `MauiProgram.cs`.
-
----
-
-## Troubleshooting
-
-### Build errors
-
-| Error | Likely Cause | Solution |
-|-------|-------------|----------|
-| `NETSDK1136` `The target framework 'net10.0-android' was not found` | .NET 10 SDK not installed | Install [.NET 10.0 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) |
-| `APPX0002` `The 'Android' target platform is not installed` | Android workload missing | `dotnet workload install maui-android` or install via Visual Studio installer |
-| `XA0000` `Could not find android.jar` | Android SDK not found | Set `ANDROID_HOME` environment variable to your Android SDK path |
-| Build succeeds but deployment fails | Device not detected or API level too low | Verify `adb devices` lists your device. Ensure device runs API 26+. |
-
-### Model conversion errors
-
-| Error | Likely Cause | Solution |
-|-------|-------------|----------|
-| `OSError: [E050] Can't find model` | HuggingFace model not cached | Check internet connection. Models download automatically on first run. |
-| `CUDA out of memory` | GPU VRAM exhausted during conversion | Use `--device cpu` to convert on CPU (slower but works) |
-| `onnx.onnx_cpp2py_export.mapper.MappingError` | ONNX opset version mismatch | Update `torch` and `onnx` to latest versions: `pip install --upgrade torch onnx` |
-| `TypeError: 'NoneType' object is not subscriptable` | Model name mismatch | Verify the model name in the converter script matches the HuggingFace repo |
-
-### Runtime errors
-
-| Error | Likely Cause | Solution |
-|-------|-------------|----------|
-| `OnnxRuntimeException` `Model not found` | ONNX models not in app data directory | Run `convert_all.py` with output pointing to `Resources/Raw/models/` and rebuild |
-| `MediaCodec` encoder creation fails | Device H.264 encoder not available | Check device supports H.264 encoding. Rare on modern Android devices. |
-| App crashes during model load | Out of memory | Close other apps. Some devices with <2 GB RAM may not have enough contiguous memory. |
-| Video appears corrupted or green | NV12 conversion issue | Verify `ConvertRgbaToNv12` in `AndroidVideoEncoder.cs` matches the device's expected YUV format |
-
-### Permission issues
-
-- On Android 13+ (API 33+), gallery access uses `READ_MEDIA_IMAGES`. The `READ_EXTERNAL_STORAGE` permission is not requested on these devices.
-- Camera permission is only requested when the user taps the camera button.
-- If permissions are denied, the app gracefully falls back to the other input method.
-
----
-
-## License
-
-This project is licensed under the MIT License. See `LICENSE` for details.
-
-## Acknowledgments
-
-- **[MobileI2V](https://huggingface.co/hustvl/MobileI2V)** — The image-to-video diffusion model (HustVL / Huazhong University of Science and Technology).
-- **[Turbo-VAED](https://huggingface.co/hustvl/Turbo-VAED)** — The efficient video decoder for latent-to-frame conversion.
-- **[ONNX Runtime](https://onnxruntime.ai)** — Cross-platform inference engine for ONNX models.
-- **[.NET MAUI](https://learn.microsoft.com/dotnet/maui)** — Cross-platform UI framework for building native mobile apps with .NET.
-- **[CommunityToolkit.Mvvm](https://learn.microsoft.com/dotnet/communitytoolkit/mvvm)** — MVVM source generators and observable patterns.
-- **[SkiaSharp](https://github.com/mono/SkiaSharp)** — Cross-platform 2D graphics library.
+旧版の `scripts/convert/convert_*.py`、Qwen2 関連、ノートブック、Android 向けテストプロジェクトは、前提が公式実装と合わないため削除しました。

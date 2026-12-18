@@ -11,37 +11,40 @@
 
     <ApplicationTitle>MobileI2V</ApplicationTitle>
     <ApplicationId>com.mobilei2v.console</ApplicationId>
-    <ApplicationDisplayVersion>1.0</ApplicationDisplayVersion>
-    <ApplicationVersion>1</ApplicationVersion>
+    <ApplicationDisplayVersion>2.0</ApplicationDisplayVersion>
+    <ApplicationVersion>2</ApplicationVersion>
 
     <SupportedOSPlatformVersion>26</SupportedOSPlatformVersion>
+
+    <!-- Galaxy S21 (Snapdragon 888) = ARM64 only. -->
+    <RuntimeIdentifiers>android-arm64</RuntimeIdentifiers>
+    <AndroidPackageFormat>apk</AndroidPackageFormat>
+    <!-- Model files are large; store them uncompressed so they can be streamed/copied quickly. -->
+    <AndroidStoreUncompressedFileExtensions>.onnx;.bin</AndroidStoreUncompressedFileExtensions>
   </PropertyGroup>
 
-  <PropertyGroup Condition="'$(Configuration)|$(TargetFramework)|$(Platform)'=='Debug|net10.0-android|AnyCPU'">
+  <PropertyGroup Condition="'$(Configuration)' == 'Debug'">
     <EmbedAssembliesIntoApk>True</EmbedAssembliesIntoApk>
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- App Icon -->
     <MauiIcon Include="Resources\AppIcon\appicon.svg" ForegroundFile="Resources\AppIcon\appicon.svg" Color="#1A1A2E" />
-
-    <!-- Splash Screen -->
     <MauiSplashScreen Include="Resources\Splash\splash.svg" Color="#1A1A2E" BaseSize="128,128" />
 
-    <!-- Images -->
-    <MauiImage Include="Resources\Images\*" />
+    <!-- Optional bundled models. LogicalName is always "models/<file>" with a
+         forward slash (the old "%(RecursiveDir)" produced "models\x.onnx" on
+         Windows builds, which Android could never open). -->
+    <MauiAsset Include="Resources\Raw\models\*.onnx;Resources\Raw\models\*.bin;Resources\Raw\models\models_manifest.json"
+               LogicalName="models/%(Filename)%(Extension)" />
+  </ItemGroup>
 
-    <!-- Custom Fonts -->
-    <MauiFont Include="Resources\Fonts\*" />
-
-    <!-- Raw Assets -->
-    <MauiAsset Include="Resources\Raw\**" LogicalName="%(RecursiveDir)%(Filename)%(Extension)" />
-    <EmbeddedResource Include="Resources\Raw\PromptTemplates.json" />
+  <ItemGroup>
+    <ProjectReference Include="..\MobileI2V.Core\MobileI2V.Core.csproj" />
   </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Maui.Controls" Version="10.0.80" />
-    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.27.0" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.27.1" />
     <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
     <PackageReference Include="CommunityToolkit.Maui" Version="14.2.0" />
     <PackageReference Include="CommunityToolkit.Maui.MediaElement" Version="10.0.0" />

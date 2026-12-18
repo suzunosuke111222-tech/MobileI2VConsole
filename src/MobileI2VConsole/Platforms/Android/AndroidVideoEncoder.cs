@@ -1,211 +1,221 @@
 using Android.Media;
-using Android.OS;
 using Java.Nio;
 using MobileI2VConsole.Services;
 
 namespace MobileI2VConsole.Platforms.Android;
 
 /// <summary>
-/// Android-specific video encoder that wraps MediaCodec to encode raw RGBA frames
-/// into an H.264 .mp4 video file.
+/// H.264/MP4 encoder on Android MediaCodec + MediaMuxer (hardware encoder, offline).
+///
+/// Changes vs. the previous version:
+/// * uses COLOR_FormatYUV420Flexible + MediaCodec.GetInputImage(), i.e. honours the
+///   encoder's real plane layout / row stride / pixel stride instead of assuming a
+///   TI-specific format (0x7F000100) and a packed buffer,
+/// * fixes the swapped U/V order of the old NV12 writer,
+/// * adds the track on INFO_OUTPUT_FORMAT_CHANGED and uses the non-deprecated
+///   GetInputBuffer/GetOutputBuffer API,
+/// * BT.601 limited range with 2×2 chroma averaging.
 /// </summary>
 public class AndroidVideoEncoder : IVideoEncoder
 {
-    // TI-specific flexible YUV420 semi-planar color format constant (0x7F000100)
-    private const int ColorFormatYuv420 = 2130706688;
+    public Task<string> EncodeFramesAsync(byte[][] frames, string outputPath, int width, int height, int fps,
+        IProgress<double>? progress = null, CancellationToken ct = default)
+        => Task.Run(() => Encode(frames, outputPath, width, height, fps, progress, ct), ct);
 
-    public async Task<string> EncodeFramesAsync(
-        byte[][] frames,
-        string outputPath,
-        int width,
-        int height,
-        int fps,
-        IProgress<double>? progress = null,
-        CancellationToken ct = default)
+    private static string Encode(byte[][] frames, string outputPath, int width, int height, int fps,
+        IProgress<double>? progress, CancellationToken ct)
     {
-        if (frames == null || frames.Length == 0)
-            throw new ArgumentException("At least one frame is required");
+        if (frames.Length == 0) throw new ArgumentException("At least one frame is required");
+        if ((width & 1) != 0 || (height & 1) != 0) throw new ArgumentException("width/height must be even");
+        Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
+        if (File.Exists(outputPath)) File.Delete(outputPath);
 
-        // Ensure output directory exists
-        var outputDir = Path.GetDirectoryName(outputPath);
-        if (!string.IsNullOrEmpty(outputDir))
-            Directory.CreateDirectory(outputDir);
-
-        // Remove existing file if present
-        if (File.Exists(outputPath))
-            File.Delete(outputPath);
-
-        var mimeType = MediaFormat.MimetypeVideoAvc;
-        const int bitRate = 4_000_000; // 4 Mbps
-        const int iFrameInterval = 1; // 1 second
-
-        // Configure MediaFormat
-        var format = MediaFormat.CreateVideoFormat(mimeType, width, height);
-        format.SetInteger(MediaFormat.KeyColorFormat, ColorFormatYuv420);
-        format.SetInteger(MediaFormat.KeyBitRate, bitRate);
+        var mime = MediaFormat.MimetypeVideoAvc;
+        var format = MediaFormat.CreateVideoFormat(mime, width, height);
+        format.SetInteger(MediaFormat.KeyColorFormat, (int)MediaCodecCapabilities.Formatyuv420flexible);
+        format.SetInteger(MediaFormat.KeyBitRate, Math.Max(1_000_000, width * height * fps / 4));
         format.SetInteger(MediaFormat.KeyFrameRate, fps);
-        format.SetInteger(MediaFormat.KeyIFrameInterval, iFrameInterval);
+        format.SetInteger(MediaFormat.KeyIFrameInterval, 1);
 
-        using var mediaCodec = MediaCodec.CreateEncoderByType(mimeType);
-        if (mediaCodec == null)
-            throw new InvalidOperationException("Failed to create MediaCodec encoder for H.264");
-
-        mediaCodec.Configure(format, null, null, MediaCodecConfigFlags.Encode);
-        mediaCodec.Start();
-
-        var outputFile = new Java.IO.File(outputPath);
-        var pfd = ParcelFileDescriptor.Open(outputFile, ParcelFileMode.ReadWrite);
-        using var mediaMuxer = new MediaMuxer(pfd.FileDescriptor, 0); // 0 = OutputFormat.Mpeg4
-
-        var trackIndex = -1;
-        var muxerStarted = false;
-        var frameCount = 0;
-        var totalFrames = frames.Length;
-        var presentationTimeUs = 0L;
-        var frameDurationUs = 1_000_000L / fps;
-
-        var inputBuffers = mediaCodec.GetInputBuffers();
-        var outputBuffers = mediaCodec.GetOutputBuffers();
-
-        var inputFrameIndex = 0;
-        var outputDone = false;
-
-        while (!outputDone && !ct.IsCancellationRequested)
+        var codec = MediaCodec.CreateEncoderByType(mime)
+                    ?? throw new InvalidOperationException("No H.264 encoder available");
+        MediaMuxer? muxer = null;
+        try
         {
-            // Feed input frames
-            if (inputFrameIndex < totalFrames)
+            codec.Configure(format, null, null, MediaCodecConfigFlags.Encode);
+            codec.Start();
+            muxer = new MediaMuxer(outputPath, MuxerOutputType.Mpeg4);
+            int track = -1;
+            bool muxerStarted = false, inputDone = false, outputDone = false;
+            int next = 0, written = 0;
+            long frameUs = 1_000_000L / fps;
+            var info = new MediaCodec.BufferInfo();
+
+            while (!outputDone)
             {
-                var inputBufferIndex = mediaCodec.DequeueInputBuffer(10_000); // 10ms timeout
-                if (inputBufferIndex >= 0)
+                ct.ThrowIfCancellationRequested();
+                if (!inputDone)
                 {
-                    var inputBuffer = inputBuffers[inputBufferIndex];
-                    inputBuffer.Clear();
-
-                    // Convert RGBA to NV12 (YUV420 semi-planar)
-                    var yuvData = ConvertRgbaToNv12(frames[inputFrameIndex], width, height);
-                    inputBuffer.Put(yuvData);
-
-                    var flags = inputFrameIndex == totalFrames - 1
-                        ? MediaCodecBufferFlags.EndOfStream
-                        : 0;
-
-                    mediaCodec.QueueInputBuffer(inputBufferIndex, 0, yuvData.Length,
-                        presentationTimeUs, flags);
-
-                    inputFrameIndex++;
-                    presentationTimeUs += frameDurationUs;
-                }
-            }
-
-            // Dequeue output
-            var outputBufferInfo = new MediaCodec.BufferInfo();
-            var outputBufferIndex = mediaCodec.DequeueOutputBuffer(outputBufferInfo, 10_000);
-
-            if (outputBufferIndex >= 0)
-            {
-                var outputBuffer = outputBuffers[outputBufferIndex];
-                var isConfigFrame = (outputBufferInfo.Flags & MediaCodecBufferFlags.CodecConfig) != 0;
-
-                if (!isConfigFrame && outputBufferInfo.Size > 0)
-                {
-                    if (!muxerStarted)
+                    int inIdx = codec.DequeueInputBuffer(10_000);
+                    if (inIdx >= 0)
                     {
-                        trackIndex = mediaMuxer.AddTrack(mediaCodec.OutputFormat);
-                        mediaMuxer.Start();
-                        muxerStarted = true;
+                        long pts = next * frameUs;
+                        if (next < frames.Length)
+                        {
+                            int capacity = codec.GetInputBuffer(inIdx)!.Capacity();
+                            using var image = codec.GetInputImage(inIdx)
+                                              ?? throw new InvalidOperationException("Encoder has no Image input");
+                            WriteYuv(image, frames[next], width, height);
+                            codec.QueueInputBuffer(inIdx, 0, capacity, pts, 0);
+                            next++;
+                        }
+                        else
+                        {
+                            codec.QueueInputBuffer(inIdx, 0, 0, pts, MediaCodecBufferFlags.EndOfStream);
+                            inputDone = true;
+                        }
                     }
-
-                    outputBuffer.Position(outputBufferInfo.Offset);
-                    var encodedData = new byte[outputBufferInfo.Size];
-                    outputBuffer.Get(encodedData, 0, outputBufferInfo.Size);
-
-                    mediaMuxer.WriteSampleData(trackIndex, ByteBuffer.Wrap(encodedData),
-                        outputBufferInfo);
-
-                    frameCount++;
-                    progress?.Report((double)frameCount / totalFrames);
                 }
 
-                mediaCodec.ReleaseOutputBuffer(outputBufferIndex, false);
-
-                if ((outputBufferInfo.Flags & MediaCodecBufferFlags.EndOfStream) != 0)
-                    outputDone = true;
-            }
-            else if (outputBufferIndex == (int)MediaCodecInfoState.OutputBuffersChanged)
-            {
-                outputBuffers = mediaCodec.GetOutputBuffers();
-            }
-            else if (outputBufferIndex == (int)MediaCodecInfoState.TryAgainLater)
-            {
-                if (inputFrameIndex >= totalFrames)
+                int outIdx = codec.DequeueOutputBuffer(info, 10_000);
+                if (outIdx == (int)MediaCodecInfoState.OutputFormatChanged)
                 {
-                    // No more input, wait briefly for remaining output
-                    await Task.Delay(10, ct);
+                    if (muxerStarted) throw new InvalidOperationException("format changed twice");
+                    track = muxer.AddTrack(codec.OutputFormat);
+                    muxer.Start();
+                    muxerStarted = true;
+                }
+                else if (outIdx >= 0)
+                {
+                    var buf = codec.GetOutputBuffer(outIdx)!;
+                    if ((info.Flags & MediaCodecBufferFlags.CodecConfig) != 0) info.Size = 0;
+                    if (info.Size > 0)
+                    {
+                        if (!muxerStarted) throw new InvalidOperationException("muxer not started");
+                        buf.Position(info.Offset);
+                        buf.Limit(info.Offset + info.Size);
+                        muxer.WriteSampleData(track, buf, info);
+                        written++;
+                        progress?.Report(Math.Min(1.0, (double)written / frames.Length));
+                    }
+                    codec.ReleaseOutputBuffer(outIdx, false);
+                    if ((info.Flags & MediaCodecBufferFlags.EndOfStream) != 0) outputDone = true;
                 }
             }
+            muxer.Stop();
         }
-
-        // Flush and stop
-        try { mediaCodec.SignalEndOfInputStream(); } catch { }
-        mediaCodec.Stop();
-        mediaCodec.Release();
-
-        if (muxerStarted)
+        finally
         {
-            try { mediaMuxer.Stop(); } catch { }
+            try { codec.Stop(); } catch { }
+            codec.Release();
+            muxer?.Release();
         }
-        mediaMuxer.Release();
-
-        ct.ThrowIfCancellationRequested();
-
-        if (!File.Exists(outputPath))
-            throw new InvalidOperationException("Video encoding failed — output file not created");
-
+        if (!File.Exists(outputPath) || new FileInfo(outputPath).Length == 0)
+            throw new InvalidOperationException("Video encoding failed: no output");
         return outputPath;
     }
 
-    /// <summary>
-    /// Converts RGBA byte array to NV12 (YUV420 semi-planar) format
-    /// required by Android MediaCodec.
-    /// </summary>
-    private static byte[] ConvertRgbaToNv12(byte[] rgba, int width, int height)
+    private static void WriteYuv(Image image, byte[] rgba, int w, int h)
     {
-        int frameSize = width * height;
-        int ySize = frameSize;
-        int uvSize = frameSize / 2; // UV plane is half the size (quarter resolution × 2 channels)
-        var nv12 = new byte[ySize + uvSize];
-
-        int yIndex = 0;
-        int uvIndex = ySize;
-
-        for (int j = 0; j < height; j++)
+        var planes = image.GetPlanes()!;
+        int cw = w / 2, ch = h / 2;
+        // --- luma ---
+        var yPlane = planes[0];
+        var yBuf = yPlane.Buffer!;
+        var row = new byte[Math.Max(w, cw * 2)];
+        for (int y = 0; y < h; y++)
         {
-            for (int i = 0; i < width; i++)
+            for (int x = 0; x < w; x++)
             {
-                int pixelIndex = (j * width + i) * 4;
-                byte r = rgba[pixelIndex];
-                byte g = rgba[pixelIndex + 1];
-                byte b = rgba[pixelIndex + 2];
-                // a = rgba[pixelIndex + 3]; // alpha unused for video
-
-                // Y = 0.299*R + 0.587*G + 0.114*B
-                int y = (r * 77 + g * 150 + b * 29) >> 8;
-                nv12[yIndex++] = (byte)Math.Clamp(y, 0, 255);
-
-                // U/V at half resolution
-                if (j % 2 == 0 && i % 2 == 0)
+                int s = (y * w + x) * 4;
+                row[x] = (byte)((66 * rgba[s] + 129 * rgba[s + 1] + 25 * rgba[s + 2] + 128 + 4096) >> 8);
+            }
+            yBuf.Position(y * yPlane.RowStride);
+            if (yPlane.PixelStride == 1) yBuf.Put(row, 0, w);
+            else for (int x = 0; x < w; x++) yBuf.Put(y * yPlane.RowStride + x * yPlane.PixelStride, (sbyte)row[x]);
+        }
+        // --- chroma (2x2 average) ---
+        var u = new byte[cw * ch];
+        var v = new byte[cw * ch];
+        for (int y = 0; y < ch; y++)
+        for (int x = 0; x < cw; x++)
+        {
+            int r = 0, g = 0, b = 0;
+            for (int dy = 0; dy < 2; dy++)
+            for (int dx = 0; dx < 2; dx++)
+            {
+                int s = ((2 * y + dy) * w + 2 * x + dx) * 4;
+                r += rgba[s]; g += rgba[s + 1]; b += rgba[s + 2];
+            }
+            r = (r + 2) >> 2; g = (g + 2) >> 2; b = (b + 2) >> 2;
+            u[y * cw + x] = (byte)Math.Clamp((-38 * r - 74 * g + 112 * b + 128 + 32768) >> 8, 0, 255);
+            v[y * cw + x] = (byte)Math.Clamp((112 * r - 94 * g - 18 * b + 128 + 32768) >> 8, 0, 255);
+        }
+        var uPlane = planes[1];
+        var vPlane = planes[2];
+        var uBuf = uPlane.Buffer!;
+        var vBuf = vPlane.Buffer!;
+        if (uPlane.PixelStride == 1 && vPlane.PixelStride == 1)
+        {
+            WritePlanar(uBuf, uPlane.RowStride, u, cw, ch);
+            WritePlanar(vBuf, vPlane.RowStride, v, cw, ch);
+            return;
+        }
+        if (uPlane.PixelStride == 2 && vPlane.PixelStride == 2 && uPlane.RowStride == vPlane.RowStride)
+        {
+            // Semi-planar: find out whether V follows U (NV12) or U follows V (NV21).
+            bool nv12 = Aliases(uBuf, 1, vBuf, 0);
+            bool nv21 = !nv12 && Aliases(vBuf, 1, uBuf, 0);
+            if (nv12 || nv21)
+            {
+                var (first, second, buf) = nv12 ? (u, v, uBuf) : (v, u, vBuf);
+                int stride = uPlane.RowStride;
+                for (int y = 0; y < ch; y++)
                 {
-                    // U = -0.169*R - 0.331*G + 0.499*B + 128
-                    int u = ((-r * 43 - g * 84 + b * 127) >> 8) + 128;
-                    // V = 0.499*R - 0.418*G - 0.0813*B + 128
-                    int v = ((r * 127 - g * 107 - b * 21) >> 8) + 128;
-
-                    nv12[uvIndex++] = (byte)Math.Clamp(v, 0, 255); // V first in NV12
-                    nv12[uvIndex++] = (byte)Math.Clamp(u, 0, 255); // U second
+                    for (int x = 0; x < cw; x++)
+                    {
+                        row[2 * x] = first[y * cw + x];
+                        row[2 * x + 1] = second[y * cw + x];
+                    }
+                    buf.Position(y * stride);
+                    // the last byte of the last row may lie beyond this view's limit
+                    int len = Math.Min(2 * cw, buf.Limit() - y * stride);
+                    buf.Put(row, 0, len);
                 }
+                if (2 * cw > (nv12 ? uBuf : vBuf).Limit() - (ch - 1) * stride)
+                {
+                    var other = nv12 ? vBuf : uBuf;
+                    var otherArr = nv12 ? v : u;
+                    other.Put((ch - 1) * stride + 2 * (cw - 1), (sbyte)otherArr[ch * cw - 1]);
+                }
+                return;
             }
         }
+        // Generic fallback (slow, element-wise).
+        for (int y = 0; y < ch; y++)
+        for (int x = 0; x < cw; x++)
+        {
+            uBuf.Put(y * uPlane.RowStride + x * uPlane.PixelStride, (sbyte)u[y * cw + x]);
+            vBuf.Put(y * vPlane.RowStride + x * vPlane.PixelStride, (sbyte)v[y * cw + x]);
+        }
+    }
 
-        return nv12;
+    /// <summary>True if a[ia] and b[ib] are the same memory byte.</summary>
+    private static bool Aliases(ByteBuffer a, int ia, ByteBuffer b, int ib)
+    {
+        if (a.Limit() <= ia || b.Limit() <= ib) return false;
+        a.Put(ia, (sbyte)0x5A);
+        if (b.Get(ib) != 0x5A) return false;
+        a.Put(ia, (sbyte)0x25);
+        return b.Get(ib) == 0x25;
+    }
+
+    private static void WritePlanar(ByteBuffer buf, int stride, byte[] src, int cw, int ch)
+    {
+        for (int y = 0; y < ch; y++)
+        {
+            buf.Position(y * stride);
+            buf.Put(src, y * cw, cw);
+        }
     }
 }

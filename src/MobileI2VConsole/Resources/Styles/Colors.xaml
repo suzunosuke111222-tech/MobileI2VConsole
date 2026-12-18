@@ -55,5 +55,7 @@
     <Color x:Key="Gray600">#404040</Color>
     <Color x:Key="Gray900">#212121</Color>
     <Color x:Key="Gray950">#141414</Color>
+    <!-- Used by all pages; was referenced but never defined (runtime XAML error). -->
+    <Color x:Key="PageBackgroundColor">#121212</Color>
 
 </ResourceDictionary>

@@ -12,3 +12,10 @@ tests/MobileI2VConsole.Tests/bin/*
 scripts/convert/models/__pycache__/*
 scripts/model/*
 src/MobileI2VConsole/obj/*
+**/bin/
+**/obj/
+src/MobileI2VConsole/Resources/Raw/models/*.onnx
+src/MobileI2VConsole/Resources/Raw/models/*.bin
+src/MobileI2VConsole/Resources/Raw/models/models_manifest.json
+work/
+__pycache__/

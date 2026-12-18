@@ -1,8 +1,9 @@
+using System.Diagnostics;
+using System.Text.Json;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using MobileI2VConsole.Models;
 using MobileI2VConsole.Services;
-using System.Text.Json;
 
 namespace MobileI2VConsole.ViewModels;
 
@@ -14,34 +15,18 @@ public partial class GenerationViewModel : ObservableObject
     private readonly IFileService _fileService;
     private CancellationTokenSource? _cts;
 
-    [ObservableProperty]
-    private string? request;
+    [ObservableProperty] private string? request;
+    [ObservableProperty] private string stepName = "Preparing…";
+    [ObservableProperty] private double progress;
+    [ObservableProperty] private string progressText = "";
+    [ObservableProperty] private bool isRunning = true;
+    [ObservableProperty] private bool isCompleted;
+    [ObservableProperty] private string? resultPath;
+    [ObservableProperty] private string? errorMessage;
+    [ObservableProperty] private bool hasError;
+    [ObservableProperty] private string details = "";
 
-    [ObservableProperty]
-    private string stepName = "Preparing...";
-
-    [ObservableProperty]
-    private double progress;
-
-    [ObservableProperty]
-    private string progressText = "";
-
-    [ObservableProperty]
-    private bool isRunning = true;
-
-    [ObservableProperty]
-    private bool isCompleted;
-
-    [ObservableProperty]
-    private string? resultPath;
-
-    [ObservableProperty]
-    private string? errorMessage;
-
-    public GenerationViewModel(
-        IInferenceOrchestrator orchestrator,
-        IVideoEncoder videoEncoder,
-        IFileService fileService)
+    public GenerationViewModel(IInferenceOrchestrator orchestrator, IVideoEncoder videoEncoder, IFileService fileService)
     {
         _orchestrator = orchestrator;
         _videoEncoder = videoEncoder;
@@ -50,61 +35,41 @@ public partial class GenerationViewModel : ObservableObject
 
     partial void OnRequestChanged(string? value)
     {
-        if (value != null)
-        {
-            // Start generation automatically when request is received
-            _ = StartGenerationAsync();
-        }
+        if (value != null) _ = StartGenerationAsync();
     }
+
+    partial void OnErrorMessageChanged(string? value) => HasError = !string.IsNullOrEmpty(value);
 
     private async Task StartGenerationAsync()
     {
         if (string.IsNullOrEmpty(Request)) return;
-
         _cts = new CancellationTokenSource();
         IsRunning = true;
         IsCompleted = false;
         ErrorMessage = null;
-
+        var sw = Stopwatch.StartNew();
         try
         {
-            var genRequest = JsonSerializer.Deserialize<GenerationRequest>(Request);
-            if (genRequest == null)
-            {
-                ErrorMessage = "Invalid generation request";
-                return;
-            }
-
-            var progress = new Progress<GenerationProgress>(p =>
+            var genRequest = JsonSerializer.Deserialize<GenerationRequest>(Request)
+                             ?? throw new InvalidOperationException("Invalid generation request");
+            var reporter = new Progress<GenerationProgress>(p =>
             {
                 StepName = p.StepName;
                 Progress = p.OverallProgress;
-                if (p.TotalFrames > 0)
-                    ProgressText = $"Frame {p.CurrentFrame}/{p.TotalFrames}";
-                else
-                    ProgressText = $"{p.OverallProgress:P0}";
+                ProgressText = $"{p.OverallProgress:P0} · {sw.Elapsed:mm\\:ss}";
             });
 
-            // Run inference pipeline (background thread to keep UI responsive)
-            var rawFrames = await Task.Run(
-                () => _orchestrator.GenerateVideoAsync(genRequest, progress, _cts.Token), _cts.Token);
+            var video = await _orchestrator.GenerateVideoAsync(genRequest, reporter, _cts.Token);
+            Details = string.Join("\n", video.Log);
 
-            // Encode video
-            StepName = "Encoding video";
-            var outputPath = Path.Combine(_fileService.GetOutputDirectory(),
-                $"video_{DateTime.Now:yyyyMMddHHmmss}.mp4");
-
-            var encodeProgress = new Progress<double>(p =>
-            {
-                Progress = 0.9 + p * 0.1;
-                ProgressText = $"Encoding {p:P0}";
-            });
-
-            var videoPath = await _videoEncoder.EncodeFramesAsync(
-                rawFrames, outputPath, genRequest.Width, genRequest.Height,
+            StepName = "Encoding MP4";
+            await _fileService.InitializeAsync();
+            var outputPath = Path.Combine(_fileService.GetOutputDirectory(), $"video_{DateTime.Now:yyyyMMdd_HHmmss}.mp4");
+            var encodeProgress = new Progress<double>(p => Progress = 0.95 + p * 0.05);
+            ResultPath = await _videoEncoder.EncodeFramesAsync(video.FramesRgba, outputPath, video.Width, video.Height,
                 genRequest.Fps, encodeProgress, _cts.Token);
-
-            ResultPath = videoPath;
+            StepName = $"Done in {sw.Elapsed:mm\\:ss} ({video.Width}x{video.Height}, {video.FramesRgba.Length} frames)";
+            Progress = 1;
             IsCompleted = true;
         }
         catch (OperationCanceledException)
@@ -113,11 +78,12 @@ public partial class GenerationViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            ErrorMessage = $"Generation failed: {ex.Message}";
+            ErrorMessage = $"Generation failed: {ex.GetType().Name}: {ex.Message}";
         }
         finally
         {
             IsRunning = false;
+            GC.Collect();
         }
     }
 
@@ -125,18 +91,13 @@ public partial class GenerationViewModel : ObservableObject
     private void Cancel()
     {
         _cts?.Cancel();
-        StepName = "Cancelling...";
+        StepName = "Cancelling…";
     }
 
     [RelayCommand]
     private async Task ViewResultAsync()
     {
         if (!string.IsNullOrEmpty(ResultPath))
-        {
-            await Shell.Current.GoToAsync("result", new Dictionary<string, object>
-            {
-                ["VideoPath"] = ResultPath
-            });
-        }
+            await Shell.Current.GoToAsync("result", new Dictionary<string, object> { ["VideoPath"] = ResultPath });
     }
 }

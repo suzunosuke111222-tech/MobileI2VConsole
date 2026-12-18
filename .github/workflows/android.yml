@@ -1,0 +1,278 @@
+name: convert-validate-build
+
+# 1. convert   : official weights -> ONNX (fp32 + int8), numerical checks against
+#                the official PyTorch code, real image -> real videos (+ verification)
+# 2. parity    : the C# pipeline (src/MobileI2V.Core) run on Linux on the same
+#                models/input must reproduce the Python frames
+# 3. apk       : .NET MAUI Android APK, arm64-v8a only (Galaxy S21 / Snapdragon 888)
+#
+# Weights are downloaded from Hugging Face *at build time only*.  The app itself
+# has no INTERNET permission.  No self-hosted server / VPS is used.
+
+on:
+  workflow_dispatch:
+    inputs:
+      presets:
+        description: "Resolution presets to export"
+        default: "256p,360p,480p,720p"
+      frames:
+        description: "Frame counts to export (9 and/or 17)"
+        default: "9,17"
+      video_tests:
+        description: "Video generation tests preset:orientation:frames:precision:sampler:steps"
+        default: >-
+          256p:landscape:17:fp32:flow_euler:30
+          256p:landscape:17:int8:flow_euler:30
+          256p:landscape:9:int8:flow_euler:30
+          256p:portrait:17:int8:flow_euler:30
+          256p:landscape:17:int8:distilled2:2
+          360p:landscape:17:int8:flow_euler:30
+          480p:landscape:17:int8:flow_euler:30
+          720p:landscape:17:int8:flow_euler:30
+      bundle_models:
+        description: "Bundle an int8 model set into the APK (large APK)"
+        type: boolean
+        default: false
+      bundle_presets:
+        description: "Presets to bundle when bundle_models=true"
+        default: "256p,360p,480p"
+  push:
+    branches: [main, offline-android-port]
+    paths-ignore: ["**.md"]
+  pull_request:
+
+env:
+  OFFICIAL_REPO: https://github.com/hustvl/MobileI2V.git
+  OFFICIAL_COMMIT: 0063740743d06a60796242e650d7df8ba0a1b920
+  PRESETS: ${{ github.event.inputs.presets || '256p,360p,480p,720p' }}
+  FRAMES: ${{ github.event.inputs.frames || '9,17' }}
+  DOTNET_VERSION: "10.0.x"
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: scripts/convert/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          pip install -r scripts/convert/requirements.txt
+
+      - name: Checkout official MobileI2V (pinned)
+        run: |
+          git init official && cd official
+          git remote add origin "$OFFICIAL_REPO"
+          git fetch --depth 1 origin "$OFFICIAL_COMMIT"
+          git checkout FETCH_HEAD
+
+      - name: Cache weights
+        uses: actions/cache@v4
+        with:
+          path: weights
+          key: weights-hybrid371-turboLTX-ltxvae-v1
+
+      - name: Download official weights (build time only)
+        run: |
+          python - <<'EOF'
+          from huggingface_hub import hf_hub_download, snapshot_download
+          hf_hub_download("hustvl/MobileI2V", "hybrid_371.pth", local_dir="weights")
+          hf_hub_download("hustvl/Turbo-VAED", "Turbo-VAED-LTX.pth", local_dir="weights")
+          snapshot_download("Lightricks/LTX-Video", allow_patterns=["vae/*"], local_dir="weights/ltx")
+          EOF
+          ls -la weights weights/ltx/vae
+
+      - name: Export ONNX (+ per-graph ONNX Runtime vs PyTorch checks)
+        run: |
+          python scripts/convert/export_all.py \
+            --official-repo official --transformer weights/hybrid_371.pth \
+            --ltx-vae weights/ltx/vae --turbo-vaed weights/Turbo-VAED-LTX.pth \
+            --presets "$PRESETS" --frames "$FRAMES" --output out/models
+          ls -la out/models
+          du -sh out/models
+
+      - name: Test image (first frame of an official demo clip)
+        run: |
+          python -c "from PIL import Image; Image.open('official/asset/videos/video1.gif').convert('RGB').save('test_input.png')"
+          python -c "from PIL import Image; im=Image.open('test_input.png'); print(im.size)"
+
+      - name: Validate against official implementation
+        run: |
+          python scripts/convert/validate_official.py \
+            --official-repo official --transformer weights/hybrid_371.pth \
+            --ltx-vae weights/ltx/vae --turbo-vaed weights/Turbo-VAED-LTX.pth \
+            --models out/models --image test_input.png --report out/validation_official.json
+
+      - name: Generate and verify videos
+        env:
+          SPECS: ${{ github.event.inputs.video_tests || '256p:landscape:17:fp32:flow_euler:30 256p:landscape:17:int8:flow_euler:30 256p:landscape:9:int8:flow_euler:30 256p:portrait:17:int8:flow_euler:30 256p:landscape:17:int8:distilled2:2 360p:landscape:17:int8:flow_euler:30 480p:landscape:17:int8:flow_euler:30 720p:landscape:17:int8:flow_euler:30' }}
+        run: |
+          # skip specs whose preset was not exported
+          specs=""
+          for s in $SPECS; do p=${s%%:*}; case ",$PRESETS," in *",$p,"*) specs="$specs $s";; esac; done
+          bash scripts/ci/run_video_tests.sh out/models test_input.png out/videos "$specs"
+
+      - name: Phone bundle (int8, smaller)
+        run: |
+          python scripts/convert/make_bundle.py --src out/models --dst out/bundle_int8 --precision int8
+          du -sh out/bundle_int8
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: validation-and-videos
+          retention-days: 14
+          path: |
+            out/validation_official.json
+            out/models/models_manifest.json
+            out/videos/**
+            test_input.png
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mobilei2v-models-int8
+          retention-days: 7
+          compression-level: 0
+          path: out/bundle_int8/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mobilei2v-models-full
+          retention-days: 3
+          compression-level: 0
+          path: out/models/
+
+  parity:
+    needs: convert
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install numpy==2.1.2
+      - uses: actions/download-artifact@v4
+        with:
+          name: mobilei2v-models-full
+          path: models
+      - uses: actions/download-artifact@v4
+        with:
+          name: validation-and-videos
+          path: ref
+      - name: Unit tests (RNG / schedule / rounding)
+        run: dotnet test tests/MobileI2V.Core.Tests -c Release
+      - name: C# pipeline vs Python reference (same models, same input, same seed)
+        run: |
+          set -e
+          for run in 256p_landscape_17f_fp32_flow_euler30 256p_landscape_17f_int8_flow_euler30 256p_landscape_17f_int8_distilled22; do
+            meta=ref/out/videos/$run/meta.json
+            [ -f "$meta" ] || { echo "missing $meta"; exit 1; }
+            read preset orient frames prec sampler steps <<< $(python -c "import json;m=json.load(open('$meta'));print(m['preset'],m['orientation'],m['frames'],m['precision'],m['sampler'],m['steps'])")
+            dotnet run --project tools/MobileI2V.Cli -c Release -- \
+              --models models --raw-input ref/out/videos/$run/input.rgb --preset $preset --orientation $orient \
+              --frames $frames --precision $prec --sampler $sampler --steps $steps --seed 42 --flow-score 2.0 --out cs/$run
+            python scripts/convert/compare_frames.py cs/$run/frames.rgb ref/out/videos/$run/frames.rgb --min-psnr 40 | tee cs/$run/compare.json
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: csharp-parity
+          path: cs/**/*.json
+
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - name: Install MAUI Android workload
+        run: dotnet workload install maui-android
+      - name: Android SDK dependencies
+        run: |
+          dotnet build src/MobileI2VConsole/MobileI2VConsole.csproj -t:InstallAndroidDependencies -f net10.0-android \
+            -p:AndroidSdkDirectory="$ANDROID_HOME" -p:AcceptAndroidSDKLicenses=True
+
+      - name: Build APK (Release, android-arm64)
+        run: |
+          dotnet publish src/MobileI2VConsole/MobileI2VConsole.csproj -f net10.0-android -c Release \
+            -r android-arm64 -p:AndroidPackageFormat=apk -p:AndroidSdkDirectory="$ANDROID_HOME" -o out/apk
+          ls -la out/apk
+
+      - name: Inspect APK
+        run: |
+          APK=$(ls out/apk/*-Signed.apk | head -1)
+          echo "APK=$APK" >> $GITHUB_ENV
+          unzip -l "$APK" | grep -E "lib/.*/(libonnxruntime|libSkiaSharp)" | tee apk_libs.txt
+          grep -q "lib/arm64-v8a/libonnxruntime.so" apk_libs.txt
+          if grep -q "lib/x86" apk_libs.txt; then echo "::error::x86 libs in APK"; exit 1; fi
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/aapt2" dump badging "$APK" | grep -E "package:|native-code|uses-permission|sdkVersion" | tee badging.txt
+          if grep -q "android.permission.INTERNET" badging.txt; then echo "::error::INTERNET permission present"; exit 1; fi
+          ls -la "$APK"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MobileI2V-android-arm64-apk
+          path: ${{ env.APK }}
+
+  apk-bundled:
+    # APK with an int8 model set inside (only when requested).
+    if: ${{ github.event.inputs.bundle_models == 'true' }}
+    needs: convert
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: sudo rm -rf /usr/local/lib/android/sdk/system-images /opt/ghc /opt/hostedtoolcache/CodeQL || true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - run: dotnet workload install maui-android
+      - run: |
+          dotnet build src/MobileI2VConsole/MobileI2VConsole.csproj -t:InstallAndroidDependencies -f net10.0-android \
+            -p:AndroidSdkDirectory="$ANDROID_HOME" -p:AcceptAndroidSDKLicenses=True
+      - uses: actions/download-artifact@v4
+        with:
+          name: mobilei2v-models-full
+          path: full_models
+      - run: |
+          python3 scripts/convert/make_bundle.py --src full_models --dst src/MobileI2VConsole/Resources/Raw/models \
+            --precision int8 --presets "${{ github.event.inputs.bundle_presets }}"
+          rm -rf full_models
+      - run: |
+          dotnet publish src/MobileI2VConsole/MobileI2VConsole.csproj -f net10.0-android -c Release \
+            -r android-arm64 -p:AndroidPackageFormat=apk -p:AndroidSdkDirectory="$ANDROID_HOME" -o out/apk
+          APK=$(ls out/apk/*-Signed.apk | head -1); echo "APK=$APK" >> $GITHUB_ENV
+          unzip -l "$APK" | grep -E "assets/models/" | head -20
+          ls -la "$APK"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MobileI2V-android-arm64-apk-with-models
+          compression-level: 0
+          path: ${{ env.APK }}

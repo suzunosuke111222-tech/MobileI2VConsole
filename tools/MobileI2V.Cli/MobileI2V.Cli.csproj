@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Linux/Windows host harness that runs the exact C# pipeline used by the
+       app (src/MobileI2V.Core) on real ONNX models. Used by CI to check that
+       the C# implementation produces the same frames as the Python reference. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\MobileI2V.Core\MobileI2V.Core.csproj" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.27.1" />
+  </ItemGroup>
+
+</Project>

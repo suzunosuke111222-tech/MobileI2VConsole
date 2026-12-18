@@ -1,215 +1,174 @@
+using Microsoft.Maui.Storage;
+using System.Collections.ObjectModel;
+using System.Text.Json;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using MobileI2VConsole.Models;
 using MobileI2VConsole.Services;
-using System.Collections.ObjectModel;
-using System.Text.Json;
-using Microsoft.Maui.Storage;
 
 namespace MobileI2VConsole.ViewModels;
 
 public partial class HomeViewModel : ObservableObject
 {
     private readonly IMediaPickerService _mediaPicker;
-    private readonly IFileService _fileService;
-    private readonly IModelManager _modelManager;
+    private readonly IModelStore _store;
 
-    [ObservableProperty]
-    private string? selectedImagePath;
+    [ObservableProperty] private string? selectedImagePath;
+    [ObservableProperty] private ImageSource? imagePreview;
+    [ObservableProperty] [NotifyPropertyChangedFor(nameof(HasNoImage))] private bool hasImage;
+    public bool HasNoImage => !HasImage;
+    [ObservableProperty] private bool modelsReady;
+    [ObservableProperty] private bool isChecking;
+    [ObservableProperty] private string modelStatusText = "Checking models…";
 
-    [ObservableProperty]
-    private string? promptText;
+    // Options (filled from the model manifest)
+    public ObservableCollection<string> Presets { get; } = new();
+    public ObservableCollection<string> FrameCounts { get; } = new();
+    public string[] Orientations { get; } = new[] { "auto", "landscape", "portrait" };
+    public string[] Fits { get; } = new[] { "cover", "stretch" };
+    public string[] Samplers { get; } = new[] { "flow_euler", "distilled2" };
+    public string[] Backends { get; } = new[] { "cpu", "nnapi", "nnapi-fp16" };
+    public string[] Precisions { get; } = new[] { "auto", "int8", "fp32" };
 
-    [ObservableProperty]
-    private ImageSource? imagePreview;
+    [ObservableProperty] private string? selectedPreset;
+    [ObservableProperty] private string? selectedFrames;
+    [ObservableProperty] private string selectedOrientation = "auto";
+    [ObservableProperty] private string selectedFit = "cover";
+    [ObservableProperty] private string selectedSampler = "flow_euler";
+    [ObservableProperty] private string selectedBackend = "cpu";
+    [ObservableProperty] private string selectedPrecision = "auto";
+    [ObservableProperty] private double steps = 30;
+    [ObservableProperty] private double flowScore = 2.0;
+    [ObservableProperty] private string seedText = "42";
+    [ObservableProperty] private string externalModelsPath = ModelStore.ExternalModelsDirectory() ?? "";
 
-    [ObservableProperty]
-    private bool isModelDownloaded;
+    public bool IsStepsEnabled => SelectedSampler == "flow_euler";
+    public string StepsLabel => SelectedSampler == "flow_euler" ? $"Steps: {(int)Steps}" : "Steps: 2 (fixed schedule)";
+    public string FlowScoreLabel => $"Flow score (motion): {FlowScore:F1}";
 
-    [ObservableProperty]
-    private bool isDownloading;
+    partial void OnSelectedSamplerChanged(string value)
+    {
+        OnPropertyChanged(nameof(IsStepsEnabled));
+        OnPropertyChanged(nameof(StepsLabel));
+    }
 
-    [ObservableProperty]
-    private double downloadProgress;
+    partial void OnStepsChanged(double value) => OnPropertyChanged(nameof(StepsLabel));
+    partial void OnFlowScoreChanged(double value) => OnPropertyChanged(nameof(FlowScoreLabel));
 
-    [ObservableProperty]
-    private string downloadStatusText = "Models need to be downloaded";
+    partial void OnSelectedPresetChanged(string? value) => RefreshFrameCounts();
 
-    public ObservableCollection<PromptTemplate> PromptTemplates { get; } = new();
-
-    public bool IsDownloadNeeded => !IsModelDownloaded;
-
-    partial void OnIsModelDownloadedChanged(bool value) => OnPropertyChanged(nameof(IsDownloadNeeded));
-
-    public HomeViewModel(IMediaPickerService mediaPicker, IFileService fileService, IModelManager modelManager)
+    public HomeViewModel(IMediaPickerService mediaPicker, IModelStore store)
     {
         _mediaPicker = mediaPicker;
-        _fileService = fileService;
-        _modelManager = modelManager;
-        LoadPromptTemplates();
-        _ = CheckAndExtractModelsAsync();
+        _store = store;
+        _ = CheckModelsAsync();
     }
 
     partial void OnSelectedImagePathChanged(string? value)
     {
-        if (value != null && File.Exists(value))
+        HasImage = value != null && File.Exists(value);
+        ImagePreview = HasImage ? ImageSource.FromFile(value!) : null;
+    }
+
+    [RelayCommand]
+    private async Task CheckModelsAsync()
+    {
+        if (IsChecking) return;
+        IsChecking = true;
+        ModelStatusText = "Checking models…";
+        try
         {
-            ImagePreview = ImageSource.FromFile(value);
+            var progress = new Progress<string>(s => ModelStatusText = s);
+            var state = await _store.PrepareAsync(progress);
+            ModelsReady = state.Ready;
+            ModelStatusText = state.Message;
+            Presets.Clear();
+            if (state.Manifest != null)
+            {
+                foreach (var name in state.Manifest.Presets.Select(p => p.Name).Distinct())
+                    Presets.Add(name);
+                SelectedPreset = Presets.Contains("360p") ? "360p" : Presets.FirstOrDefault();
+            }
+            RefreshFrameCounts();
+        }
+        catch (Exception ex)
+        {
+            ModelsReady = false;
+            ModelStatusText = $"Model check failed: {ex.Message}";
+        }
+        finally
+        {
+            IsChecking = false;
         }
     }
 
-    private void LoadPromptTemplates()
+    private void RefreshFrameCounts()
     {
-        try
-        {
-            // Try loading from embedded resource
-            var assembly = typeof(HomeViewModel).Assembly;
-            using var stream = FileSystem.OpenAppPackageFileAsync("PromptTemplates.json").Result;
-            if (stream != null)
-            {
-                using var reader = new StreamReader(stream);
-                var json = reader.ReadToEnd();
-                var templates = JsonSerializer.Deserialize<List<PromptTemplate>>(json);
-                if (templates != null)
-                {
-                    PromptTemplates.Clear();
-                    foreach (var t in templates)
-                        PromptTemplates.Add(t);
-                }
-            }
-        }
-        catch(Exception ex)
-        {
-            // Fallback defaults
-            PromptTemplates.Add(new PromptTemplate { Name = "Gentle Motion", Prompt = "gentle motion, smooth and subtle movement", Icon = "🌊" });
-            PromptTemplates.Add(new PromptTemplate { Name = "Cinematic Pan", Prompt = "cinematic panning shot, slow camera movement", Icon = "🎬" });
-        }
+        var manifest = _store.State.Manifest;
+        FrameCounts.Clear();
+        if (manifest == null || SelectedPreset == null) return;
+        var counts = manifest.Presets.Where(p => p.Name == SelectedPreset)
+            .SelectMany(p => p.FrameCounts).Distinct().OrderBy(x => x);
+        foreach (var c in counts) FrameCounts.Add(c.ToString());
+        SelectedFrames = FrameCounts.Contains("17") ? "17" : FrameCounts.LastOrDefault();
     }
 
     [RelayCommand]
     private async Task PickImageAsync()
     {
         var result = await _mediaPicker.PickImageAsync();
-        if (result != null)
-        {
-            SelectedImagePath = result.FullPath;
-        }
+        if (result != null) SelectedImagePath = await CopyToCacheAsync(result);
     }
 
     [RelayCommand]
     private async Task CaptureImageAsync()
     {
         var result = await _mediaPicker.CaptureImageAsync();
-        if (result != null)
-        {
-            SelectedImagePath = result.FullPath;
-        }
+        if (result != null) SelectedImagePath = await CopyToCacheAsync(result);
     }
 
-    [RelayCommand]
-    private void ApplyTemplate(PromptTemplate template)
+    private static async Task<string> CopyToCacheAsync(FileResult file)
     {
-        PromptText = template.Prompt;
-    }
-
-    [RelayCommand]
-    private async Task DownloadModelsAsync()
-    {
-        IsDownloading = true;
-        DownloadStatusText = "Downloading models...";
-        try
-        {
-            var progress = new Progress<ModelStatus>(status =>
-            {
-                DownloadProgress = status.DownloadProgress;
-                DownloadStatusText = $"Downloading {status.ModelName}... {status.DownloadProgress:P0}";
-            });
-
-            var success = true;// all models are bundled in assets, so no download is needed. //await _modelManager.DownloadModelsAsync(progress);
-            if (success)
-            {
-                IsModelDownloaded = true;
-                DownloadStatusText = "All models ready";
-            }
-        }
-        catch (Exception ex)
-        {
-            DownloadStatusText = $"Download failed: {ex.Message}";
-        }
-        finally
-        {
-            IsDownloading = false;
-        }
+        // Content URIs from the photo picker are not always plain file paths.
+        var dst = Path.Combine(FileSystem.CacheDirectory, "input" + Path.GetExtension(file.FileName));
+        await using var src = await file.OpenReadAsync();
+        await using var o = File.Create(dst);
+        await src.CopyToAsync(o);
+        return dst;
     }
 
     [RelayCommand]
     private async Task GenerateAsync()
     {
-        if (string.IsNullOrEmpty(SelectedImagePath))
+        if (!HasImage)
         {
-            await Shell.Current.DisplayAlert("No Image", "Please select an image first.", "OK");
+            await Shell.Current.DisplayAlert("No image", "Please select an image first.", "OK");
             return;
         }
-
-        if (!IsModelDownloaded)
+        if (!ModelsReady || SelectedPreset == null || SelectedFrames == null)
         {
-            await Shell.Current.DisplayAlert("Models Not Ready", 
-                "Please download the AI models first.", "OK");
+            await Shell.Current.DisplayAlert("Models not ready", ModelStatusText, "OK");
             return;
         }
+        if (!ulong.TryParse(SeedText, out var seed)) seed = (ulong)Random.Shared.NextInt64();
 
         var request = new GenerationRequest
         {
-            ImagePath = SelectedImagePath,
-            Prompt = PromptText,
-            Width = 1280,
-            Height = 720,
-            FrameCount = 17,
-            Fps = 17,
-            DiffusionSteps = 2
+            ImagePath = SelectedImagePath!,
+            Preset = SelectedPreset,
+            Orientation = SelectedOrientation,
+            Fit = SelectedFit,
+            FrameCount = int.Parse(SelectedFrames),
+            Sampler = SelectedSampler,
+            Steps = (int)Math.Round(Steps),
+            FlowScore = (float)FlowScore,
+            Seed = seed,
+            Backend = SelectedBackend,
+            Precision = SelectedPrecision,
         };
-
-        var serialized = JsonSerializer.Serialize(request);
         await Shell.Current.GoToAsync("generation", new Dictionary<string, object>
         {
-            ["Request"] = serialized
+            ["Request"] = JsonSerializer.Serialize(request),
         });
-    }
-
-    [RelayCommand]
-    private async Task CheckModelStatusAsync()
-    {
-        await CheckAndExtractModelsAsync();
-    }
-
-    private async Task CheckAndExtractModelsAsync()
-    {
-        var statuses = _modelManager.GetAllStatus();
-        if (statuses.All(s => s.IsDownloaded))
-        {
-            IsModelDownloaded = true;
-            DownloadStatusText = "All models ready";
-            return;
-        }
-
-        // Try extracting bundled models from app package (Resources/Raw)
-        DownloadStatusText = "Extracting bundled models...";
-        try
-        {
-            var success = await _modelManager.DownloadModelsAsync(null);
-            if (success)
-            {
-                IsModelDownloaded = true;
-                DownloadStatusText = "All models ready";
-            }
-            else
-            {
-                DownloadStatusText = "Models need to be downloaded";
-            }
-        }
-        catch
-        {
-            DownloadStatusText = "Models need to be downloaded";
-        }
     }
 }
