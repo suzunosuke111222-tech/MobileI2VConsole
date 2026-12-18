@@ -48,7 +48,11 @@ def main(argv=None):
     ap.add_argument("--height", type=int, required=True)
     ap.add_argument("--input-rgb", help="raw uint8 input at pixel size (pixel_h x pixel_w x 3)")
     ap.add_argument("--input-size", help="HxW of --input-rgb")
-    ap.add_argument("--min-first-psnr", type=float, default=18.0)
+    ap.add_argument("--vae-ceiling", type=float,
+                    help="PSNR of a static VAE round trip (run_pipeline meta). frame 0 must be within --max-gap dB of it")
+    ap.add_argument("--max-gap", type=float, default=3.0)
+    ap.add_argument("--min-first-psnr", type=float, default=12.0,
+                    help="absolute floor: catches a first frame unrelated to the input")
     ap.add_argument("--min-motion", type=float, default=0.5)
     ap.add_argument("--json")
     args = ap.parse_args(argv)
@@ -82,6 +86,10 @@ def main(argv=None):
         res["last_frame_psnr_vs_input"] = round(psnr(v[-1], inp), 2)
         if res["first_frame_psnr_vs_input"] < args.min_first_psnr:
             fails.append(f"first frame does not match input (PSNR {res['first_frame_psnr_vs_input']})")
+        if args.vae_ceiling is not None:
+            res["vae_roundtrip_psnr_vs_input"] = args.vae_ceiling
+            if res["first_frame_psnr_vs_input"] < args.vae_ceiling - args.max_gap:
+                fails.append(f"first frame {res['first_frame_psnr_vs_input']} dB is > {args.max_gap} dB below the VAE round trip ({args.vae_ceiling} dB)")
     res["ok"] = not fails
     res["failures"] = fails
     txt = json.dumps(res, indent=2)

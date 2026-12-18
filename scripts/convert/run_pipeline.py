@@ -61,7 +61,7 @@ def session(path, threads=0):
     return ort.InferenceSession(str(path), so, providers=["CPUExecutionProvider"])
 
 
-def generate(models, entry, frames, rgb, seed, flow_score, sampler, steps, precision, log=print):
+def generate(models, entry, frames, rgb, seed, flow_score, sampler, steps, precision, log=print, roundtrip=False):
     models = pathlib.Path(models)
     fe = entry["frames"][str(frames)]
     T = spec.latent_frames(frames)
@@ -105,7 +105,17 @@ def generate(models, entry, frames, rgb, seed, flow_score, sampler, steps, preci
     timing["decode"] = time.time() - t
     if not np.isfinite(video).all():
         raise RuntimeError("non-finite decoder output")
-    return spec.to_uint8_frames(video, entry["out_h"], entry["out_w"]), z, timing
+    frames = spec.to_uint8_frames(video, entry["out_h"], entry["out_w"])
+    if roundtrip:
+        # Diagnostic: decode a static latent (every frame = image latent).
+        # Its first frame bounds how close frame 0 of any video can get to the
+        # input (VAE encoder + Turbo-VAED loss only, no diffusion).
+        dec = session(models / fe["vae_decoder"])
+        static = np.repeat(ref, T, axis=2)
+        rt = dec.run(None, {"latent": static})[0]
+        del dec
+        timing["roundtrip_frames"] = spec.to_uint8_frames(rt, entry["out_h"], entry["out_w"])
+    return frames, z, timing
 
 
 def write_mp4(frames_u8, path, fps=17):
@@ -145,13 +155,25 @@ def main(argv=None):
         rgb.tofile(out / "input.rgb")
     t0 = time.time()
     frames, z, timing = generate(args.models, entry, args.frames, rgb, args.seed, args.flow_score,
-                                 args.sampler, args.steps, args.precision)
+                                 args.sampler, args.steps, args.precision, roundtrip=True)
+    rt = timing.pop("roundtrip_frames")
+    rt[0].tofile(out / "roundtrip_frame0.rgb")
+    inp = rgb[: frames.shape[1], : frames.shape[2]].astype(np.float64)
+    def _psnr(a):
+        mse = np.mean((a.astype(np.float64) - inp) ** 2)
+        return round(float(99.0 if mse == 0 else 10 * np.log10(255.0 ** 2 / mse)), 2)
+    vae_ceiling = _psnr(rt[0])
+    # contact sheet: input | frame 0 | middle | last
+    idx = [0, len(frames) // 2, len(frames) - 1]
+    sheet = np.concatenate([rgb[: frames.shape[1], : frames.shape[2]]] + [frames[i] for i in idx], axis=1)
+    Image.fromarray(sheet).save(out / "contact_sheet.jpg", quality=90)
     frames.tofile(out / "frames.rgb")
     np.save(out / "final_latent.npy", z)
     write_mp4(frames, out / "video.mp4")
     meta = vars(args) | {"out_h": int(frames.shape[1]), "out_w": int(frames.shape[2]),
                          "num_frames": int(frames.shape[0]), "pixel_h": p.pixel_h, "pixel_w": p.pixel_w,
                          "timing_s": {k: round(v, 2) for k, v in timing.items()},
+                         "vae_roundtrip_psnr_vs_input": vae_ceiling,
                          "total_s": round(time.time() - t0, 2)}
     (out / "meta.json").write_text(json.dumps(meta, indent=2))
     print(json.dumps(meta, indent=2))

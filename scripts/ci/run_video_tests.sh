@@ -7,8 +7,8 @@ MODELS=$1; IMAGE=$2; OUT=$3; SPECS=$4
 HERE=$(cd "$(dirname "$0")/../convert" && pwd)
 mkdir -p "$OUT"
 summary="$OUT/summary.md"
-echo "| run | frames | size | time (s) | first-frame PSNR vs input | motion (max mean abs diff) | result |" > "$summary"
-echo "|---|---|---|---|---|---|---|" >> "$summary"
+echo "| run | frames | size | time (s) | VAE round-trip PSNR | first-frame PSNR | last-frame PSNR | motion (max mean abs diff vs f0) | result |" > "$summary"
+echo "|---|---|---|---|---|---|---|---|---|" >> "$summary"
 fail=0
 for spec in $SPECS; do
   IFS=: read -r preset orient frames prec sampler steps <<< "$spec"
@@ -21,11 +21,13 @@ for spec in $SPECS; do
   H=$(python -c "import json;print(json.load(open('$dir/meta.json'))['out_h'])")
   PH=$(python -c "import json;m=json.load(open('$dir/meta.json'));print(f\"{m['pixel_h']}x{m['pixel_w']}\")")
   T=$(python -c "import json;print(json.load(open('$dir/meta.json'))['total_s'])")
+  V=$(python -c "import json;print(json.load(open('$dir/meta.json'))['vae_roundtrip_psnr_vs_input'])")
   if python "$HERE/verify_video.py" "$dir/video.mp4" --frames "$frames" --width "$W" --height "$H" \
-       --input-rgb "$dir/input.rgb" --input-size "$PH" --json "$dir/verify.json"; then ok=PASS; else ok=FAIL; fail=1; fi
+       --input-rgb "$dir/input.rgb" --input-size "$PH" --vae-ceiling "$V" --json "$dir/verify.json"; then ok=PASS; else ok=FAIL; fail=1; fi
   P=$(python -c "import json;print(json.load(open('$dir/verify.json')).get('first_frame_psnr_vs_input'))")
   M=$(python -c "import json;print(max(json.load(open('$dir/verify.json'))['mean_abs_diff_vs_first']))")
-  echo "| $name | $frames | ${W}x${H} | $T | $P | $M | $ok |" >> "$summary"
+  L=$(python -c "import json;print(json.load(open('$dir/verify.json')).get('last_frame_psnr_vs_input'))")
+  echo "| $name | $frames | ${W}x${H} | $T | $V | $P | $L | $M | $ok |" >> "$summary"
   echo "::endgroup::"
 done
 cat "$summary"
